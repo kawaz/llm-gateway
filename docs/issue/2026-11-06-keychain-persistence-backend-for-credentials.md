@@ -43,3 +43,12 @@ kawaz 発案 (2026-11-06)。着手は DR-0042 / DR-0043 のリリース後。
 - [ ] 上記 5 点を決めた DR を起こす
 - [ ] `store = "keychain"` で選べる keychain backend を実装 (macOS のみ)
 - [ ] dev build / unstable のローカル署名手順を justfile に追加
+
+## 追記 (2026-11-27): 置き場の選び方と、署名のビルドに課す条件
+
+reference の `macos-process-protection` (M3、M4) に照らすと、DR で決めることに次を足す。
+
+1. **置き場は 2 通りから選ぶ**。llm-gateway の常駐は利用者のログインセッションの LaunchAgent (`daemon supervise`、DR-0028) なので、実行ファイルを app の形の bundle (`Contents/MacOS/` と `embedded.provisionprofile`) にできるなら (a) data protection keychain と access group が第一候補になる。(b) ファイル型の Keychain の ACL (上の本文の案、`SecAccess` / `SecTrustedApplication`) は API ごと非推奨で、(a) を使えない形 (bundle にしない素の実行ファイル) の時だけの選択肢 (一次資料: TN3137、SDK のヘッダの `API_DEPRECATED`)。bundle にすると、`PATH` の入口を symlink で保てることは pam-passkey の findings `2026-11-15-data-protection-keychain-stage1` が観測している
+2. **ACL の requirement は Team ID だけにしない**。Team ID だけの requirement は、同じ Team の署名の任意のバイナリに読ませる。(b) を使うなら、信頼アプリは llm-gateway のバイナリ自身 (`SecTrustedApplicationCreateFromPath` が作る designated requirement。identifier と Developer ID の証明書の OID と Team ID を含む) にする。上の「先に行う実機マトリクス」の「同 Team ID の別 binary から読める」は、読めてよい相手かを決めてから期待値にする
+3. **その身元を名乗る署名済みのビルドを全部 hardened にする**。ACL も access group も、プロセス本体の身元で判定し、差し込まれたライブラリを区別しない。hardened runtime でない、または `get-task-allow` 等の保護を緩める entitlement を持つ署名済みのビルドが 1 つでもあれば、そこに `DYLD_INSERT_LIBRARIES` で差し込んだライブラリから credential を読める (M3)。上の「3. 署名 identity」の dev build と unstable を Developer ID でローカル署名するなら、それらも同じ条件の対象で、署名の直後に hardened runtime のフラグと 4 つの entitlement の不在を検査し、落ちたら署名済みのファイルを消す手順 (M3 の `check_hardened`) を justfile の `sign` と release ワークフローの両方に入れる。今の `sign` と release ワークフローは `--options runtime` で署名するが、この検査は無い
+4. **socket の相手の判定の前提が変わる**。DR-0043 は「同じ uid のプロセスは設定も credential も読める者なので、pid で見分けても信頼の境界は変わらない」を理由に peer の uid だけを見る。credential を keychain に移すと、同じ uid のプロセスは credential を読めなくなるので、socket の入口から credential を使わせる・出させる経路 (M5) が残る弱点になる。どの操作をどの相手に許すかを、この backend の DR で一緒に決める
