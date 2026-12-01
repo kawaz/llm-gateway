@@ -139,6 +139,8 @@
 - 再開の直後の切り替えが 20 件ある。`--resume` / `--continue` は元の会話のモデルを引き継がず、指定が無ければ設定の既定モデルで起動する (kawaz の説明 2026-12-01。再開する側のスクリプトは、元の会話の最後のモデルと effort を transcript から取って指定する形に直してある)
 - 「印なし」は自動の切り替えとは限らない。session 59915da1 の Sonnet 5.5 → Opus 5.5 は、tool のループの途中で外からモデルを変えたもので (起動スクリプトの不具合で意図と違うモデルで起動していた)、transcript に `/model` の記録が残っていない
 - 集計はすべて main の transcript の、sidechain でない行だけを数えている (subagent の transcript は読んでいない)
+- 版の自動切り替えは gateway の別名の解決で起きる。一時ダンプで実測した (2026-12-01、unstable、Claude Code を `fable[1m]` で起動した main の会話、履歴 130〜134 message の連続 3 本): 受けた本文の `model` は 3 本とも `fable` で、`request_rewrites.model` は `{"received":"fable","sent":"claude-fable-5-2"}`。応答の `message_start` は `claude-fable-5-2` を返しているが、Claude Code は次の 1 本でも `fable` を送る (応答で得た名前に切り替えない)。別名は名前が完全に一致した時だけ書き換え (`crates/llm-gateway/src/router.rs` の `resolve`)、値がパターンならその時点で一番新しい版を指す (`crates/llm-gateway/src/discovery.rs` の `resolve_alias`) ので、新しい版が一覧に現れた時点で、走っている会話も次の 1 本から新しい版へ移る。具体的な版の名前で届いた 1 本を別の版へ書き換える処理は無い
+- 未確認: `fable` 以外の別名 (`opus` 等) で起動した会話と、会話の 1 本目が同じ形か
 
 ### 変わったもの・変わっていないもの
 
