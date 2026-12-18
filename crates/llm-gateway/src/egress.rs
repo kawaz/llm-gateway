@@ -426,6 +426,10 @@ impl MessageCollector {
         let Some(raw) = self.tool_input.remove(&index) else {
             return Ok(());
         };
+        // 空の delta だけが届いた block は、start の `input` をそのまま使う。
+        if raw.is_empty() {
+            return Ok(());
+        }
         let input: Value = serde_json::from_str(&raw)?;
         let block = self
             .content_mut()
@@ -728,6 +732,27 @@ mod tests {
         );
         assert_eq!(body["stop_reason"], "tool_use");
         assert_eq!(body["usage"], json!({"input_tokens":10,"output_tokens":7}));
+    }
+
+    /// tool_use block に空文字の `input_json_delta` だけが届いたら、入力は start の
+    /// `input` のまま (引数の無い tool)。空文字を JSON として読んで応答全体を
+    /// 失敗にしない。
+    #[tokio::test]
+    async fn keeps_the_start_input_when_only_empty_tool_deltas_came() {
+        let response = adapted(
+            ResponseMode::CollectMessagesSse,
+            vec![
+                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool_1\",\"name\":\"now\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ],
+        )
+        .await;
+
+        let body: Value =
+            serde_json::from_slice(&collect_body(response.body).await.unwrap()).unwrap();
+        assert_eq!(
+            body["content"][0],
+            json!({"type":"tool_use","id":"tool_1","name":"now","input":{}})
+        );
     }
 
     /// `message_delta` の `delta` は知らない欄も message に写す (非ストリームの

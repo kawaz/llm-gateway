@@ -72,10 +72,32 @@ struct Translator {
     failed: bool,
 }
 
-#[derive(Clone, Copy)]
 enum Block {
     Text(u64),
-    Tool(u64),
+    Tool(ToolBlock),
+}
+
+/// 開いている tool_use block と、その引数の出し方を決める状態。
+///
+/// 上流は引数を delta (断片) と確定値 (`function_call_arguments.done` の
+/// `arguments`、item の `arguments`) の両方で運びうる。delta を 1 本でも出した
+/// block は delta だけを使い、出していない block は閉じる直前に確定値を
+/// 1 本の delta で出す ([`Translator::close_block`])。
+struct ToolBlock {
+    index: u64,
+    /// 非空の `input_json_delta` を出したか。
+    streamed: bool,
+    /// 上流が載せた引数の全体のうち、最後に届いたもの (空文字は持たない)。
+    arguments: Option<String>,
+}
+
+impl ToolBlock {
+    /// 引数の全体を覚える。後から届いた値が item のより新しい状態なので上書きする。
+    fn remember(&mut self, arguments: Option<&str>) {
+        if let Some(arguments) = arguments.filter(|arguments| !arguments.is_empty()) {
+            self.arguments = Some(arguments.to_owned());
+        }
+    }
 }
 
 impl Translator {
@@ -151,7 +173,13 @@ impl Translator {
                         self.ensure_started(&mut output);
                         self.close_block(&mut output);
                         let index = self.take_index();
-                        self.block = Some(Block::Tool(index));
+                        let mut tool = ToolBlock {
+                            index,
+                            streamed: false,
+                            arguments: None,
+                        };
+                        tool.remember(item.get("arguments").and_then(Value::as_str));
+                        self.block = Some(Block::Tool(tool));
                         self.saw_tool = true;
                         output.push(sse(
                             "content_block_start",
@@ -199,25 +227,27 @@ impl Translator {
             }
             "response.function_call_arguments.delta" => {
                 self.ensure_started(&mut output);
-                let index = match self.block {
-                    Some(Block::Tool(index)) => index,
-                    _ => {
-                        return Err(Error::upstream_response(
-                            "Responses API",
-                            "tool arguments arrived before the tool item".to_owned(),
-                        ));
-                    }
-                };
-                output.push(sse(
-                    "content_block_delta",
-                    json!({
-                        "type":"content_block_delta",
-                        "index":index,
-                        "delta":{"type":"input_json_delta","partial_json":event.get("delta").and_then(Value::as_str).unwrap_or("")}
-                    }),
-                ));
+                let tool = self.open_tool()?;
+                let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
+                if !delta.is_empty() {
+                    tool.streamed = true;
+                }
+                output.push(input_json_delta(tool.index, delta));
             }
-            "response.output_item.done" => self.close_block(&mut output),
+            "response.function_call_arguments.done" => {
+                self.ensure_started(&mut output);
+                self.open_tool()?
+                    .remember(event.get("arguments").and_then(Value::as_str));
+            }
+            "response.output_item.done" => {
+                let item = &event["item"];
+                if item.get("type").and_then(Value::as_str) == Some("function_call")
+                    && let Some(Block::Tool(tool)) = &mut self.block
+                {
+                    tool.remember(item.get("arguments").and_then(Value::as_str));
+                }
+                self.close_block(&mut output);
+            }
             "response.completed" => {
                 self.ensure_started(&mut output);
                 self.close_block(&mut output);
@@ -294,10 +324,36 @@ impl Translator {
         ));
     }
 
+    /// 引数のイベントが指す、開いている tool_use block。
+    fn open_tool(&mut self) -> Result<&mut ToolBlock> {
+        match &mut self.block {
+            Some(Block::Tool(tool)) => Ok(tool),
+            _ => Err(Error::upstream_response(
+                "Responses API",
+                "tool arguments arrived before the tool item".to_owned(),
+            )),
+        }
+    }
+
+    /// 開いている block を閉じる。
+    ///
+    /// tool_use block で delta を出していなければ、閉じる前に確定値を 1 本の
+    /// `input_json_delta` で出す。クライアントは stop の時点までの delta から
+    /// 入力を作る (start の `input` は `{}` で、版によっては読まない) ので、
+    /// stop より後では間に合わない。どのイベントで閉じても (item の done、
+    /// 次の item、`response.completed`) ここを通る。
     fn close_block(&mut self, output: &mut Vec<Bytes>) {
         if let Some(block) = self.block.take() {
             let index = match block {
-                Block::Text(index) | Block::Tool(index) => index,
+                Block::Text(index) => index,
+                Block::Tool(tool) => {
+                    if !tool.streamed
+                        && let Some(arguments) = &tool.arguments
+                    {
+                        output.push(input_json_delta(tool.index, arguments));
+                    }
+                    tool.index
+                }
             };
             output.push(sse(
                 "content_block_stop",
@@ -341,6 +397,17 @@ fn usage(value: Option<&Value>) -> Value {
         "cache_read_input_tokens": cache_read,
         "reasoning_output_tokens": field("/output_tokens_details/reasoning_tokens")
     })
+}
+
+fn input_json_delta(index: u64, partial_json: &str) -> Bytes {
+    sse(
+        "content_block_delta",
+        json!({
+            "type":"content_block_delta",
+            "index":index,
+            "delta":{"type":"input_json_delta","partial_json":partial_json}
+        }),
+    )
 }
 
 fn sse(event: &str, data: Value) -> Bytes {
@@ -410,6 +477,344 @@ mod tests {
 
         assert_eq!(output.matches("event: error").count(), 1, "{output}");
         assert!(output.contains("\"type\":\"overloaded_error\""), "{output}");
+    }
+
+    // ---- tool call の引数: delta と確定値 ----
+    //
+    // Responses API は 1 つの function_call の引数を 3 か所に載せる。
+    //
+    // | イベント | 欄 | 中身 |
+    // |---|---|---|
+    // | `response.function_call_arguments.delta` | `delta` | 引数の JSON 文字列の断片 (0 本以上) |
+    // | `response.function_call_arguments.done` | `arguments` | 確定した引数の全体 |
+    // | `response.output_item.done` (function_call) | `item.arguments` | 同上 (item の最終状態) |
+    //
+    // 現行の Codex backend は 3 つとも出し、delta の連結と 2 つの確定値は一致する
+    // (2026-12-18 の実測、docs/findings/2026-12-18-openai-tool-arguments-delta-and-done.md)。
+    // ただし上流が delta を出さずに確定値だけを返すと、delta だけから引数を作る
+    // 変換ではクライアントに start (`input: {}`) と stop しか届かない。Claude Code は
+    // それを入力 `{}` として tool を実行し、必須引数の欠けで失敗する (gateway は
+    // エラーにしないので気づきにくい)。そこで:
+    //
+    // - 非空の delta を 1 本でも出した block は delta だけを使う (確定値で二重に出さない)
+    // - 出していない block は、閉じる直前に確定値 (後から届いた方) を
+    //   `input_json_delta` 1 本で出す
+    //
+    // 空文字の delta は「出した」に数えない。空の `partial_json` だけでは
+    // 入力が作れない (非ストリームの集約は空文字を JSON として読めず失敗する)。
+
+    /// upstream の Responses イベント列を SSE にして通し、出てきた Messages の
+    /// イベント (data の JSON) を順に返す。
+    async fn translated_events(events: &[Value]) -> Vec<Value> {
+        let output = translated_owned(events).await;
+        output
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect()
+    }
+
+    async fn translated_owned(events: &[Value]) -> String {
+        let bytes = crate::egress::collect_body(translate(upstream_body(events)))
+            .await
+            .unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn upstream_body(events: &[Value]) -> BodyStream {
+        let chunks: Vec<Result<Bytes>> = events
+            .iter()
+            .map(|event| Ok(Bytes::from(format!("data: {event}\n\n"))))
+            .collect();
+        Box::pin(stream::iter(chunks))
+    }
+
+    /// `index` の tool_use block に起きたことを順に並べる
+    /// (`start` / `delta:<partial_json>` / `stop`)。
+    fn tool_lifecycle(events: &[Value], index: u64) -> Vec<String> {
+        events
+            .iter()
+            .filter(|event| event["index"] == index)
+            .map(|event| match event["type"].as_str().unwrap() {
+                "content_block_start" => {
+                    assert_eq!(event["content_block"]["type"], "tool_use", "{event}");
+                    assert_eq!(event["content_block"]["input"], json!({}), "{event}");
+                    "start".to_owned()
+                }
+                "content_block_delta" => {
+                    assert_eq!(event["delta"]["type"], "input_json_delta", "{event}");
+                    format!("delta:{}", event["delta"]["partial_json"].as_str().unwrap())
+                }
+                "content_block_stop" => "stop".to_owned(),
+                other => panic!("unexpected event {other}: {event}"),
+            })
+            .collect()
+    }
+
+    const ARGS: &str = r#"{"command":"echo lab-ok"}"#;
+
+    /// 実測の Codex backend と同じ形の function_call の added (`arguments` は空)。
+    fn added(id: &str) -> Value {
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":id,"call_id":format!("call_{id}"),"name":"Bash","arguments":"","status":"in_progress"}})
+    }
+
+    fn arguments_delta(id: &str, delta: &str) -> Value {
+        json!({"type":"response.function_call_arguments.delta","item_id":id,"output_index":0,"delta":delta})
+    }
+
+    fn arguments_done(id: &str, arguments: &str) -> Value {
+        json!({"type":"response.function_call_arguments.done","item_id":id,"output_index":0,"arguments":arguments})
+    }
+
+    fn item_done(id: &str, arguments: Option<&str>) -> Value {
+        let mut item = json!({"type":"function_call","id":id,"call_id":format!("call_{id}"),"name":"Bash","status":"completed"});
+        if let Some(arguments) = arguments {
+            item["arguments"] = json!(arguments);
+        }
+        json!({"type":"response.output_item.done","output_index":0,"item":item})
+    }
+
+    fn completed() -> Value {
+        json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1}}})
+    }
+
+    /// 形 1: delta なし + `function_call_arguments.done` だけ。
+    ///
+    /// item.done の item には arguments を載せず、`arguments.done` だけが引数を
+    /// 運ぶ。その値を delta 1 本で出し、それから block を閉じる (stop の後に出すと
+    /// クライアントは block を閉じた時点の `{}` で tool を実行する)。
+    #[tokio::test]
+    async fn sends_the_arguments_done_value_when_no_delta_came() {
+        let events = translated_events(&[
+            added("fc_1"),
+            arguments_done("fc_1", ARGS),
+            item_done("fc_1", None),
+            completed(),
+        ])
+        .await;
+
+        assert_eq!(
+            tool_lifecycle(&events, 0),
+            ["start", &format!("delta:{ARGS}"), "stop"]
+        );
+    }
+
+    /// 形 2: delta なし + `output_item.done` の `item.arguments` だけ。
+    ///
+    /// `function_call_arguments.done` も来ない上流でも、item の最終状態から
+    /// 引数を出す。
+    #[tokio::test]
+    async fn sends_the_done_items_arguments_when_no_delta_came() {
+        let events =
+            translated_events(&[added("fc_1"), item_done("fc_1", Some(ARGS)), completed()]).await;
+
+        assert_eq!(
+            tool_lifecycle(&events, 0),
+            ["start", &format!("delta:{ARGS}"), "stop"]
+        );
+    }
+
+    /// 形 3: delta あり + 確定値あり (現行の Codex backend の形)。
+    ///
+    /// delta をそのまま 1 本ずつ写し、確定値は出さない。確定値も出すと
+    /// クライアントは delta の連結の後ろに同じ JSON をもう一度つなげ、
+    /// 入力が JSON として壊れる。
+    #[tokio::test]
+    async fn does_not_repeat_the_arguments_after_deltas() {
+        let events = translated_events(&[
+            added("fc_1"),
+            arguments_delta("fc_1", r#"{"command":"#),
+            arguments_delta("fc_1", r#""echo lab-ok"}"#),
+            arguments_done("fc_1", ARGS),
+            item_done("fc_1", Some(ARGS)),
+            completed(),
+        ])
+        .await;
+
+        assert_eq!(
+            tool_lifecycle(&events, 0),
+            [
+                "start",
+                r#"delta:{"command":"#,
+                r#"delta:"echo lab-ok"}"#,
+                "stop"
+            ]
+        );
+    }
+
+    /// 空文字の delta だけでは「出した」に数えず、確定値を出す。
+    ///
+    /// 空の `partial_json` は入力に何も足さない。これを「出した」に数えると
+    /// 形 1 と同じく入力が `{}` のまま残る。空の delta 自体はそのまま写す
+    /// (届いたイベントは落とさない)。
+    #[tokio::test]
+    async fn an_empty_delta_does_not_count_as_streamed_arguments() {
+        let events = translated_events(&[
+            added("fc_1"),
+            arguments_delta("fc_1", ""),
+            arguments_done("fc_1", ARGS),
+            item_done("fc_1", Some(ARGS)),
+            completed(),
+        ])
+        .await;
+
+        assert_eq!(
+            tool_lifecycle(&events, 0),
+            ["start", "delta:", &format!("delta:{ARGS}"), "stop"]
+        );
+    }
+
+    /// 引数の無い tool で確定値も空なら、delta を足さない (入力は start の `{}`)。
+    ///
+    /// 空文字を `input_json_delta` にしても入力は作れず、非ストリームの集約では
+    /// JSON として読めずに失敗する。
+    #[tokio::test]
+    async fn sends_no_delta_for_empty_arguments() {
+        let events = translated_events(&[
+            added("fc_1"),
+            arguments_done("fc_1", ""),
+            item_done("fc_1", Some("")),
+            completed(),
+        ])
+        .await;
+
+        assert_eq!(tool_lifecycle(&events, 0), ["start", "stop"]);
+    }
+
+    /// `output_item.done` が来ないまま `response.completed` で閉じる block も、
+    /// 閉じる前に確定値を出す (どの経路で閉じても同じ)。
+    #[tokio::test]
+    async fn sends_the_arguments_when_the_response_completes_the_block() {
+        let events =
+            translated_events(&[added("fc_1"), arguments_done("fc_1", ARGS), completed()]).await;
+
+        assert_eq!(
+            tool_lifecycle(&events, 0),
+            ["start", &format!("delta:{ARGS}"), "stop"]
+        );
+    }
+
+    /// added の item に引数が載っていて、その後に何も来なければそれを使う。
+    ///
+    /// 実測の Codex backend の added は `arguments: ""` だが、added の item も
+    /// その時点の item の状態なので、後から何も来なければ最後に知った値として使う。
+    #[tokio::test]
+    async fn sends_the_added_items_arguments_when_nothing_else_came() {
+        let mut first = added("fc_1");
+        first["item"]["arguments"] = json!(ARGS);
+        let events = translated_events(&[first, item_done("fc_1", None), completed()]).await;
+
+        assert_eq!(
+            tool_lifecycle(&events, 0),
+            ["start", &format!("delta:{ARGS}"), "stop"]
+        );
+    }
+
+    /// 1 応答に function_call が 2 つあると、上流は item を 1 つずつ順に流す
+    /// (added → 引数 → done → 次の added。実測)。delta を出したかどうかと確定値は
+    /// block ごとに持ち、前の block の状態を次へ持ち越さない。
+    ///
+    /// 1 つ目は delta あり、2 つ目は delta なし + 確定値だけ。2 つ目にも引数が
+    /// 1 回だけ載り、1 つ目に確定値が重ならない。
+    #[tokio::test]
+    async fn keeps_arguments_per_tool_block() {
+        let read = r#"{"path":"a.txt"}"#;
+        let events = translated_events(&[
+            added("fc_1"),
+            arguments_delta("fc_1", ARGS),
+            arguments_done("fc_1", ARGS),
+            item_done("fc_1", Some(ARGS)),
+            added("fc_2"),
+            arguments_done("fc_2", read),
+            item_done("fc_2", Some(read)),
+            completed(),
+        ])
+        .await;
+
+        assert_eq!(
+            tool_lifecycle(&events, 0),
+            ["start", &format!("delta:{ARGS}"), "stop"]
+        );
+        assert_eq!(
+            tool_lifecycle(&events, 1),
+            ["start", &format!("delta:{read}"), "stop"]
+        );
+    }
+
+    /// tool の item より前に届いた `arguments.done` は、delta と同じく upstream の
+    /// 応答の誤りとして止める (どの block の引数か決められない)。
+    #[tokio::test]
+    async fn arguments_done_before_the_tool_item_is_an_error() {
+        let result = crate::egress::collect_body(translate(upstream_body(&[
+            arguments_done("fc_1", ARGS),
+            completed(),
+        ])))
+        .await;
+
+        assert!(result.is_err());
+    }
+
+    /// クライアントが `stream: false` の時 (非ストリームの集約) も、3 つの形で
+    /// tool_use の `input` が同じ引数になる。
+    ///
+    /// 非ストリームの応答は、この変換の出力 (Messages SSE) を egress が 1 つの
+    /// JSON に集め直したもの。集約は `input_json_delta` の連結だけから `input` を
+    /// 作るので、変換が確定値を delta にして出せば集約にもそのまま載る。
+    #[tokio::test]
+    async fn collected_message_has_the_arguments_in_every_shape() {
+        use crate::egress::{Headers, Response, ResponseMode, SentResponse, finish_response};
+
+        let shapes = [
+            (
+                "delta なし + arguments.done だけ",
+                vec![
+                    added("fc_1"),
+                    arguments_done("fc_1", ARGS),
+                    item_done("fc_1", None),
+                    completed(),
+                ],
+            ),
+            (
+                "delta なし + item.done だけ",
+                vec![added("fc_1"), item_done("fc_1", Some(ARGS)), completed()],
+            ),
+            (
+                "delta あり + 確定値あり",
+                vec![
+                    added("fc_1"),
+                    arguments_delta("fc_1", r#"{"command":"#),
+                    arguments_delta("fc_1", r#""echo lab-ok"}"#),
+                    arguments_done("fc_1", ARGS),
+                    item_done("fc_1", Some(ARGS)),
+                    completed(),
+                ],
+            ),
+        ];
+        for (shape, events) in shapes {
+            let mut headers = Headers::default();
+            headers.set("content-type", "text/event-stream");
+            let response = finish_response(SentResponse {
+                response: Response {
+                    status: 200,
+                    headers,
+                    body: translate(upstream_body(&events)),
+                },
+                mode: ResponseMode::CollectMessagesSse,
+                dropped: Vec::new(),
+            })
+            .await
+            .unwrap();
+            let body: Value =
+                serde_json::from_slice(&crate::egress::collect_body(response.body).await.unwrap())
+                    .unwrap();
+
+            assert_eq!(body["stop_reason"], "tool_use", "{shape}: {body}");
+            assert_eq!(
+                body["content"],
+                json!([{"type":"tool_use","id":"call_fc_1","name":"Bash","input":{"command":"echo lab-ok"}}]),
+                "{shape}: {body}"
+            );
+        }
     }
 
     /// chunk が SSE 行の途中で切れてもイベントを失わない。
