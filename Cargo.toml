@@ -81,7 +81,7 @@ sha2 = "0.10"
 # base64url。PKCE の値と、id_token (JWT) の payload に使う。
 base64 = "0.22"
 # ns 認証 `jwt` の Ed25519 署名の検証 (DR-0030 §6)。`verify_strict` で非正準な署名を弾く。
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 # ns 認証 `token` の照合を定数時間で行う。
 subtle = "2"
 # Unix socket の bind / connect。path が sun_path (macOS 104 / Linux 108 バイト) を
