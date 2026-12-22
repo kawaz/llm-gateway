@@ -45,6 +45,15 @@
 //! 違うため。Anthropic の `input_tokens` はキャッシュ分を含まないが、OpenAI の
 //! それは cached も cache write も含む総数 ([`OPENAI_REFINEMENTS`])。
 //!
+//! # prompt の長さで単価が変わる行
+//!
+//! 1 本の prompt (cache の読み書きを含む入力の全量) がしきい値を超えると全区分
+//! の単価が上がるモデルがある。その行は `Row::over` でしきい値と高い側の
+//! 単価を足す。判定は 1 本ごとで、集計は積むときに超えた 1 本の分を内数として
+//! 分けておく ([`crate::stats::Counters::long_context`])。額は今までどおり閲覧の
+//! たびに計算するので、単価の改定は過去日にも遡って効く。しきい値の改定は
+//! 遡らない (どちらの側に積んだかは積んだ時点の表で決まる)。
+//!
 //! # 倍率でなく実値で持つ
 //!
 //! Anthropic の cache write (5 分) は input の 1.25 倍、cache read は 0.1 倍だが、
@@ -52,7 +61,7 @@
 //! upstream (Anthropic の 1 時間 TTL は 2 倍、OpenAI に TTL 別の値付けは無い) を
 //! 足したときに表とコードの両方を直すことになる。
 
-use crate::metering::{Pricing, TokenKind};
+use crate::metering::{LongContext, Pricing, TokenKind};
 use crate::pattern;
 
 // 表を読みやすくするための別名。指しているのは core の区分の綴り。
@@ -89,6 +98,9 @@ struct Row {
     rates: &'static [(&'static str, f64)],
     /// 内訳区分 → その値を含んでいる親区分。
     refinements: &'static [(&'static str, &'static str)],
+    /// prompt がこの数を超えた 1 本に当てる単価。持たない行は `None`
+    /// ([`Row::over`] で足す)。
+    long_context: Option<(u64, &'static [(&'static str, f64)])>,
 }
 
 const fn row(
@@ -100,6 +112,20 @@ const fn row(
         patterns,
         rates,
         refinements,
+        long_context: None,
+    }
+}
+
+impl Row {
+    /// prompt が `prompt_tokens` を**超えた** 1 本に `rates` を当てる。
+    ///
+    /// 挙げる区分は行の `rates` と揃える。片方にしか無い区分は、その側の
+    /// 1 本でだけ課金される。
+    const fn over(self, prompt_tokens: u64, rates: &'static [(&'static str, f64)]) -> Row {
+        Row {
+            long_context: Some((prompt_tokens, rates)),
+            ..self
+        }
     }
 }
 
@@ -294,6 +320,31 @@ static TABLE: &[Row] = &[
         ],
         ANTHROPIC_REFINEMENTS,
     ),
+    // Haiku 5.5 は prompt の長さで単価が変わる (2026-12-22 確認 / pricing doc の
+    // 「Long context pricing」)。prompt (input + cache read + cache write) が
+    // 100,000 トークンを超えた 1 本は、cache 分と output も含めて全区分が 5 倍。
+    // 判定は 1 本ごとで、超えた 1 本も前後の 1 本の単価は変えない。
+    row(
+        &["claude-haiku-5-5", "claude-haiku-5-5-*"],
+        &[
+            (INPUT, 0.1),
+            (OUTPUT, 0.5),
+            (CACHE_WRITE, 0.125),
+            (CACHE_WRITE_1H, 0.2),
+            (CACHE_READ, 0.01),
+        ],
+        ANTHROPIC_REFINEMENTS,
+    )
+    .over(
+        100_000,
+        &[
+            (INPUT, 0.5),
+            (OUTPUT, 2.5),
+            (CACHE_WRITE, 0.625),
+            (CACHE_WRITE_1H, 1.0),
+            (CACHE_READ, 0.05),
+        ],
+    ),
     row(
         &["claude-haiku-4-5", "claude-haiku-4-5-*"],
         &[
@@ -396,11 +447,12 @@ pub fn for_model(model: &str) -> Option<Pricing> {
     let row = TABLE
         .iter()
         .find(|row| pattern::matches_any(row.patterns, model))?;
-    let rates: std::collections::BTreeMap<_, _> = row
-        .rates
-        .iter()
-        .map(|(kind, usd)| (TokenKind::new(*kind), *usd))
-        .collect();
+    let rates = |rates: &[(&str, f64)]| -> std::collections::BTreeMap<_, _> {
+        rates
+            .iter()
+            .map(|(kind, usd)| (TokenKind::new(*kind), *usd))
+            .collect()
+    };
     Some(Pricing {
         // 宣言は単価の有無で絞らずに全部渡す。課金は単価のある内訳だけを引き
         // ([`Pricing::cost`])、閲覧は全部を引いて数え方を揃える
@@ -410,7 +462,11 @@ pub fn for_model(model: &str) -> Option<Pricing> {
             .iter()
             .map(|(child, parent)| (TokenKind::new(*child), TokenKind::new(*parent)))
             .collect(),
-        rates,
+        rates: rates(row.rates),
+        long_context: row.long_context.map(|(prompt_over, long)| LongContext {
+            prompt_over,
+            rates: rates(long),
+        }),
     })
 }
 
@@ -515,6 +571,7 @@ fn is_a_date(suffix: &str) -> bool {
 mod tests {
     use super::*;
     use crate::metering::TokenUsage;
+    use std::collections::BTreeMap;
 
     /// その区分の単価。表に載っていない区分は `None`。
     fn rate(model: &str, kind: &TokenKind) -> Option<f64> {
@@ -651,6 +708,137 @@ mod tests {
         assert_eq!(gaps(["claude-sonnet-5-6", "claude-sonnet-5-5"]), vec![]);
     }
 
+    /// 1 本分の usage の額。その 1 本がしきい値を超えていれば全量を高い側で。
+    ///
+    /// 集計 (何本分かの和) では、どの 1 本が超えていたかを積むときに分けて
+    /// おく。ここは 1 本だけなので、その場で判定して渡す。
+    fn cost_of_one(model: &str, usage: &TokenUsage) -> f64 {
+        let p = for_model(model).unwrap();
+        let long = if p.is_long_context(usage) {
+            usage.clone()
+        } else {
+            TokenUsage::default()
+        };
+        p.cost(usage, &long)
+    }
+
+    /// Haiku 5.5 は prompt の長さで単価が変わる。行が無いと gap になり、コストが出ない。
+    ///
+    /// 公式の pricing 表 (2026-12-22 確認、100 万トークンあたり USD):
+    ///
+    /// | prompt | input | 5m write | 1h write | cache read | output |
+    /// |---|---|---|---|---|---|
+    /// | 100,000 トークンまで | 0.10 | 0.125 | 0.20 | 0.01 | 0.50 |
+    /// | 100,000 トークン超 | 0.50 | 0.625 | 1 | 0.05 | 2.50 |
+    ///
+    /// 行の `rates` が上の段、`long_context` が下の段としきい値を持つ。
+    #[test]
+    fn haiku_5_5_has_both_prices_from_the_official_table() {
+        let p = for_model("claude-haiku-5-5").expect("Haiku 5.5 has a row");
+        assert_eq!(
+            p.rates,
+            BTreeMap::from([
+                (TokenKind::input(), 0.1),
+                (TokenKind::input_cache_creation(), 0.125),
+                (TokenKind::input_cache_creation_1h(), 0.2),
+                (TokenKind::input_cache_read(), 0.01),
+                (TokenKind::output(), 0.5),
+            ])
+        );
+        let long = p.long_context.as_ref().expect("priced by prompt length");
+        assert_eq!(long.prompt_over, 100_000);
+        assert_eq!(
+            long.rates,
+            BTreeMap::from([
+                (TokenKind::input(), 0.5),
+                (TokenKind::input_cache_creation(), 0.625),
+                (TokenKind::input_cache_creation_1h(), 1.0),
+                (TokenKind::input_cache_read(), 0.05),
+                (TokenKind::output(), 2.5),
+            ])
+        );
+        assert_eq!(
+            for_model("claude-haiku-5-5-20261221"),
+            for_model("claude-haiku-5-5")
+        );
+        assert_eq!(gaps(["claude-haiku-5-5"]), vec![]);
+        // 4.5 は prompt の長さで単価を変えない。
+        assert_eq!(for_model("claude-haiku-4-5").unwrap().long_context, None);
+    }
+
+    /// prompt が 100,000 トークンちょうどの 1 本は安い側、100,001 なら高い側。
+    ///
+    /// prompt の長さは input + cache read + cache write の和 (「A request's prompt
+    /// length counts all of its input tokens, including cache reads and cache
+    /// writes」)。output は入らない。ここでは cache read の 1 トークンで境界を
+    /// 越える — cache hit でも prompt の長さに入り、越えた 1 本は cache read も
+    /// cache write も output も高い単価になる。
+    ///
+    /// 内訳は input 20,000 / cache read 50,000 (+1) / cache write 30,000 (うち
+    /// 1 時間 10,000) / output 1,000。
+    ///
+    /// - 100,000: 0.002 + 0.0005 + 5 分 20,000 x 0.125 + 1h 10,000 x 0.2 + 0.0005
+    ///   = $0.0075
+    /// - 100,001: 0.01 + 50,001 x 0.05 + 5 分 20,000 x 0.625 + 1h 10,000 x 1
+    ///   + 0.0025 = $0.03750005 (小数第 6 位で $0.0375)
+    #[test]
+    fn haiku_5_5_switches_above_100k_prompt_tokens() {
+        let request = |cache_read: u64| {
+            let mut usage = TokenUsage::default();
+            usage.set(TokenKind::input(), 20_000);
+            usage.set(TokenKind::input_cache_read(), cache_read);
+            usage.set(TokenKind::input_cache_creation(), 30_000);
+            usage.set(TokenKind::input_cache_creation_1h(), 10_000);
+            usage.set(TokenKind::output(), 1_000);
+            usage
+        };
+        let p = for_model("claude-haiku-5-5").unwrap();
+
+        let at_the_threshold = request(50_000);
+        assert_eq!(p.prompt_tokens(&at_the_threshold), 100_000);
+        assert!(!p.is_long_context(&at_the_threshold));
+        assert_eq!(cost_of_one("claude-haiku-5-5", &at_the_threshold), 0.0075);
+
+        let over_it = request(50_001);
+        assert_eq!(p.prompt_tokens(&over_it), 100_001);
+        assert!(p.is_long_context(&over_it));
+        assert_eq!(cost_of_one("claude-haiku-5-5", &over_it), 0.0375);
+    }
+
+    /// しきい値を超えた 1 本は、区分のどれもが高い側の単価で課金される。
+    ///
+    /// 区分を 1 つずつ 1,000,000 トークンにして、額がそのまま高い側の単価
+    /// (USD / 100 万トークン) になることを見る。input の 1,000,000 で prompt は
+    /// しきい値を超えるので、output だけの 1 本にはしきい値超えの input を添え、
+    /// その分 ($0.50) を引く。区分ごとに見るのは、境界の 1 トークン差の額では
+    /// 丸めに隠れて、どの区分が高い側で計算されたかを見分けられないため。
+    #[test]
+    fn haiku_5_5_charges_every_kind_at_the_higher_rate_above_the_threshold() {
+        let one = |kind: TokenKind| {
+            let mut usage = TokenUsage::default();
+            usage.set(kind, 1_000_000);
+            usage
+        };
+        assert_eq!(
+            cost_of_one("claude-haiku-5-5", &one(TokenKind::input())),
+            0.5
+        );
+        assert_eq!(
+            cost_of_one("claude-haiku-5-5", &one(TokenKind::input_cache_read())),
+            0.05
+        );
+        assert_eq!(
+            cost_of_one("claude-haiku-5-5", &one(TokenKind::input_cache_creation())),
+            0.625
+        );
+        let mut one_hour = one(TokenKind::input_cache_creation());
+        one_hour.set(TokenKind::input_cache_creation_1h(), 1_000_000);
+        assert_eq!(cost_of_one("claude-haiku-5-5", &one_hour), 1.0);
+        let mut with_output = one(TokenKind::input());
+        with_output.set(TokenKind::output(), 1_000_000);
+        assert_eq!(cost_of_one("claude-haiku-5-5", &with_output), 0.5 + 2.5);
+    }
+
     /// 日付付きの形も同じ行に当たる。
     #[test]
     fn a_dated_name_matches_the_same_row() {
@@ -734,6 +922,7 @@ mod tests {
                 "claude-opus-5-6",
                 "claude-sonnet-5-5",
                 "claude-sonnet-5-6",
+                "claude-haiku-5-5",
                 "gpt-5.6-luna",
                 "gpt-6-sol",
                 "gpt-6-luna",
@@ -754,14 +943,32 @@ mod tests {
         let p = for_model("claude-opus-5").unwrap();
         // input 100 万 = $5、output 100 万 = $25、
         // cache write 100 万 = $6.25、cache read 100 万 = $0.5。
-        assert_eq!(p.cost(&usage(TokenKind::input(), 1_000_000)), 5.0);
-        assert_eq!(p.cost(&usage(TokenKind::output(), 1_000_000)), 25.0);
         assert_eq!(
-            p.cost(&usage(TokenKind::input_cache_creation(), 1_000_000)),
+            p.cost(
+                &usage(TokenKind::input(), 1_000_000),
+                &TokenUsage::default()
+            ),
+            5.0
+        );
+        assert_eq!(
+            p.cost(
+                &usage(TokenKind::output(), 1_000_000),
+                &TokenUsage::default()
+            ),
+            25.0
+        );
+        assert_eq!(
+            p.cost(
+                &usage(TokenKind::input_cache_creation(), 1_000_000),
+                &TokenUsage::default()
+            ),
             6.25
         );
         assert_eq!(
-            p.cost(&usage(TokenKind::input_cache_read(), 1_000_000)),
+            p.cost(
+                &usage(TokenKind::input_cache_read(), 1_000_000),
+                &TokenUsage::default()
+            ),
             0.5
         );
 
@@ -774,7 +981,7 @@ mod tests {
         ] {
             all.set(kind, 1_000_000);
         }
-        assert_eq!(p.cost(&all), 36.75);
+        assert_eq!(p.cost(&all, &TokenUsage::default()), 36.75);
     }
 
     /// OpenAI 行ではキャッシュ分が `input` の内数。親から引いて 1 度だけ課金する。
@@ -787,7 +994,7 @@ mod tests {
         observed.set(TokenKind::input_cache_creation(), 200_000);
 
         // 普通の入力 50 万 x $4 + read 30 万 x $0.4 + write 20 万 x $5。
-        assert_eq!(p.cost(&observed), 2.0 + 0.12 + 1.0);
+        assert_eq!(p.cost(&observed, &TokenUsage::default()), 2.0 + 0.12 + 1.0);
     }
 
     /// cache write の届かない記録でも、cached の分だけは引かれる。
@@ -801,7 +1008,7 @@ mod tests {
         observed.set(TokenKind::input(), 1_000_000);
         observed.set(TokenKind::input_cache_read(), 300_000);
 
-        assert_eq!(p.cost(&observed), 2.8 + 0.12);
+        assert_eq!(p.cost(&observed, &TokenUsage::default()), 2.8 + 0.12);
     }
 
     /// Anthropic 行の `input` はキャッシュ分を含まない。引かずに足す。
@@ -812,7 +1019,7 @@ mod tests {
         observed.set(TokenKind::input(), 1_000_000);
         observed.set(TokenKind::input_cache_read(), 1_000_000);
 
-        assert_eq!(p.cost(&observed), 5.5);
+        assert_eq!(p.cost(&observed, &TokenUsage::default()), 5.5);
     }
 
     /// 表に無い区分は課金に入らない。
@@ -822,11 +1029,17 @@ mod tests {
     fn an_unlisted_kind_costs_nothing() {
         let p = for_model("claude-opus-5").unwrap();
         assert_eq!(
-            p.cost(&usage(TokenKind::new("input.audio"), 1_000_000)),
+            p.cost(
+                &usage(TokenKind::new("input.audio"), 1_000_000),
+                &TokenUsage::default()
+            ),
             0.0
         );
         assert_eq!(
-            p.cost(&usage(TokenKind::output_reasoning(), 1_000_000)),
+            p.cost(
+                &usage(TokenKind::output_reasoning(), 1_000_000),
+                &TokenUsage::default()
+            ),
             0.0,
             "reasoning is billed as part of output, not separately"
         );
@@ -838,7 +1051,7 @@ mod tests {
         assert_eq!(
             for_model("claude-opus-5")
                 .unwrap()
-                .cost(&TokenUsage::default()),
+                .cost(&TokenUsage::default(), &TokenUsage::default()),
             0.0
         );
     }
@@ -848,8 +1061,17 @@ mod tests {
     fn the_result_is_rounded() {
         let p = for_model("claude-haiku-4-5").unwrap();
         // 1 トークンは $0.000001。
-        assert_eq!(p.cost(&usage(TokenKind::input(), 1)), 0.000_001);
+        assert_eq!(
+            p.cost(&usage(TokenKind::input(), 1), &TokenUsage::default()),
+            0.000_001
+        );
         // 丸めの下に落ちる分は 0 になる (cache read 1 トークン = $0.0000001)。
-        assert_eq!(p.cost(&usage(TokenKind::input_cache_read(), 1)), 0.0);
+        assert_eq!(
+            p.cost(
+                &usage(TokenKind::input_cache_read(), 1),
+                &TokenUsage::default()
+            ),
+            0.0
+        );
     }
 }

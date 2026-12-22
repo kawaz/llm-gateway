@@ -64,6 +64,7 @@ upstream によって `input` の意味が違う。Anthropic の `input_tokens` 
 
 - **ファイル (蓄積) は upstream の usage のまま積む**。`read_usage` の総数化も単価表の宣言もそのまま
 - **gateway から外に出す時点で揃える**。`/llm-gateway/stats` の応答を組む `stats::price` で、行ごとに `Pricing::exclusive` (単価表が `input` の内訳と宣言した区分を引いた残り) を `input` に入れる。CLI はこの応答を整形するだけなので、HTTP と CLI の両方が揃う。view 側 (応答を読む外部のツール) では対処しない
+- 長い prompt の 1 本の内数 (`long_context`、DR-0011) の `input` も同じ規則で揃える。行の数の内数なので、数え方が違うと内数にならない
 - 揃える先は **cache を除いた入力**。cache の読み書きは別の区分 (`input.cache_read` / `input.cache_creation`) として既に並んでいるので、`input` を総数にする理由が無い
 - 金額は揃える前の数から出す。引き算の規則は USD と同じ宣言 (`Pricing::refines`) を使い、2 か所に持たない。宣言は単価の有無で絞らずに全部持ち、課金は単価のある内訳だけを引く (`Pricing::billable`)、閲覧は全部を引く (`Pricing::exclusive`)
 - **単価表に無いモデルの行は揃えられない**。内訳の宣言が引けないので、積んだ数のまま出し、`Entry::input_basis` を `as_recorded` にする (揃えた行は `fresh`)。CLI はその欄と、それを足し込んだ合計の欄に `*` を付け、表の下に脚注を出す。無言で混ぜない — 素性の無い過去のファイルを `unknown` に寄せるのと同じく、分からないことを分からないと出す。欄を持たない応答 (揃える前の gateway) も `as_recorded` として読む

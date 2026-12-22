@@ -276,6 +276,9 @@ impl UsageHistory {
 ///
 /// 累計は減らない (起動してから足すだけ) ので、差が負になることは無い。念のため
 /// 0 で止める。
+///
+/// 長い prompt の 1 本の分 ([`Counters::long_context`]) は差に入れない。あれは
+/// 額を出すための内数で、ここが数えたいのは枠を減らしたトークンの量。
 fn difference(
     now: &BTreeMap<String, Counters>,
     before: Option<&BTreeMap<String, Counters>>,
@@ -295,7 +298,14 @@ fn difference(
             }
         }
         if requests > 0 || !tokens.is_empty() {
-            out.insert(model.clone(), Counters { requests, tokens });
+            out.insert(
+                model.clone(),
+                Counters {
+                    requests,
+                    tokens,
+                    long_context: TokenUsage::default(),
+                },
+            );
         }
     }
     out
@@ -393,7 +403,7 @@ mod tests {
     fn the_first_reading_is_a_start_without_tokens() {
         let dir = tempfile::tempdir().unwrap();
         let (history, stats) = rig(dir.path());
-        stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(10, 0, 1));
+        stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(10, 0, 1), None);
 
         history.observe_snapshot(&CredentialId::new("a"), &five_hour(NOW, 0.3, RESET));
         history.flush().unwrap();
@@ -422,17 +432,32 @@ mod tests {
         let id = CredentialId::new("a");
 
         history.observe_snapshot(&id, &five_hour(NOW, 0.30, RESET));
-        stats.record(NOW / 1000, Some("a"), "big", "main", &tokens(10, 1000, 5));
+        stats.record(
+            NOW / 1000,
+            Some("a"),
+            "big",
+            "main",
+            &tokens(10, 1000, 5),
+            None,
+        );
         stats.record(
             NOW / 1000,
             Some("a"),
             "big",
             "keepalive",
             &tokens(1, 500, 1),
+            None,
         );
-        stats.record(NOW / 1000, Some("a"), "small", "main", &tokens(3, 0, 3));
+        stats.record(
+            NOW / 1000,
+            Some("a"),
+            "small",
+            "main",
+            &tokens(3, 0, 3),
+            None,
+        );
         history.observe_snapshot(&id, &five_hour(NOW + MINUTE, 0.31, RESET));
-        stats.record(NOW / 1000, Some("a"), "big", "main", &tokens(7, 0, 7));
+        stats.record(NOW / 1000, Some("a"), "big", "main", &tokens(7, 0, 7), None);
         history.observe_snapshot(&id, &five_hour(NOW + 2 * MINUTE, 0.33, RESET));
         history.flush().unwrap();
 
@@ -471,7 +496,7 @@ mod tests {
 
         history.observe_snapshot(&id, &five_hour(NOW, 0.30, RESET));
         for i in 1..=3 {
-            stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(1, 0, 0));
+            stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(1, 0, 0), None);
             history.observe_snapshot(&id, &five_hour(NOW + i * MINUTE, 0.30, RESET));
         }
         history.observe_snapshot(&id, &five_hour(NOW + 4 * MINUTE, 0.31, RESET));
@@ -495,7 +520,14 @@ mod tests {
         let id = CredentialId::new("a");
 
         history.observe_snapshot(&id, &five_hour(NOW, 0.30, RESET));
-        stats.record(NOW / 1000, Some("b"), "m", "main", &tokens(100, 0, 100));
+        stats.record(
+            NOW / 1000,
+            Some("b"),
+            "m",
+            "main",
+            &tokens(100, 0, 100),
+            None,
+        );
         history.observe_snapshot(&id, &five_hour(NOW + MINUTE, 0.31, RESET));
         history.flush().unwrap();
 
@@ -519,10 +551,10 @@ mod tests {
         let next_reset = RESET + FIVE_HOURS;
 
         history.observe_snapshot(&id, &five_hour(NOW, 0.80, RESET));
-        stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(50, 0, 0));
+        stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(50, 0, 0), None);
         // 新しい窓では同じ値でも、切り替わったことは行に残す。
         history.observe_snapshot(&id, &five_hour(RESET + MINUTE, 0.80, next_reset));
-        stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(2, 0, 0));
+        stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(2, 0, 0), None);
         history.observe_snapshot(&id, &five_hour(RESET + 2 * MINUTE, 0.81, next_reset));
         history.flush().unwrap();
 
@@ -617,9 +649,9 @@ mod tests {
         };
 
         history.observe_snapshot(&id, &both(NOW, 0.10, 0.40));
-        stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(1, 0, 0));
+        stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(1, 0, 0), None);
         history.observe_snapshot(&id, &both(NOW + MINUTE, 0.11, 0.40));
-        stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(2, 0, 0));
+        stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(2, 0, 0), None);
         history.observe_snapshot(&id, &both(NOW + 2 * MINUTE, 0.12, 0.41));
         history.flush().unwrap();
 
@@ -688,7 +720,14 @@ mod tests {
             ],
             NOW,
         );
-        stats.record(NOW / 1000, Some("a"), "big-1", "main", &tokens(9, 0, 9));
+        stats.record(
+            NOW / 1000,
+            Some("a"),
+            "big-1",
+            "main",
+            &tokens(9, 0, 9),
+            None,
+        );
         history.observe_limits(
             &id,
             &[
@@ -755,7 +794,7 @@ mod tests {
         let (history, stats) = rig(dir.path());
         let id = CredentialId::new("a");
         history.observe_snapshot(&id, &five_hour(NOW, 0.30, RESET));
-        stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(1, 2, 3));
+        stats.record(NOW / 1000, Some("a"), "m", "main", &tokens(1, 2, 3), None);
         history.observe_snapshot(&id, &five_hour(NOW + MINUTE, 0.31, RESET));
         history.flush().unwrap();
 

@@ -59,7 +59,7 @@ use crate::credential::time::now_unix_ms;
 use crate::dump;
 use crate::egress::BodyStream;
 use crate::events::{self, Events};
-use crate::metering::{Outcome, TokenUsage, UsageObserver};
+use crate::metering::{Outcome, Pricing, TokenUsage, UsageObserver};
 use crate::stats::Stats;
 
 /// リクエストに振る通し番号。
@@ -135,6 +135,7 @@ pub fn observe(
         credential,
         model,
         origin,
+        pricing,
     } = attribution;
     BodyObservation {
         inner: body,
@@ -151,6 +152,7 @@ pub fn observe(
         credential: credential.map(str::to_owned),
         model: model.to_owned(),
         origin: origin.to_owned(),
+        pricing: pricing.cloned(),
         dump: None,
         completion: None,
     }
@@ -170,6 +172,12 @@ pub struct Attribution<'a> {
     pub model: &'a str,
     /// 出した側の 1 語 ([`crate::provider::RequestOrigin::as_str`])。
     pub origin: &'a str,
+    /// 答えた経路がこのモデルに当てる単価。分からなければ `None`。
+    ///
+    /// 積むのはトークン数だけだが、prompt の長さで単価が変わるモデルでは、
+    /// この 1 本がどちらの単価に当たるかを積む時に分けておく
+    /// ([`Stats::record`])。
+    pub pricing: Option<&'a Pricing>,
 }
 
 /// 応答が閉じたことを知らせるのに要る値 (DR-0012)。
@@ -233,6 +241,8 @@ pub struct BodyObservation {
     model: String,
     /// 出した側の 1 語 (DR-0029)。集計を素性で割るための鍵。
     origin: String,
+    /// この 1 本に当てる単価 ([`Attribution::pricing`])。
+    pricing: Option<Pricing>,
     /// 一時ダンプの 1 本 (DR-0038)。終端と、捨てられる時に `index.jsonl` の行を
     /// 書く。動いている系列が無ければ `None`。
     dump: Option<dump::Settling>,
@@ -297,6 +307,7 @@ impl BodyObservation {
                 &self.model,
                 &self.origin,
                 usage,
+                self.pricing.as_ref(),
             );
         }
         outcome
@@ -469,6 +480,7 @@ mod tests {
                 credential: None,
                 model: "m",
                 origin: "main",
+                pricing: None,
             },
             span,
         )
@@ -856,6 +868,7 @@ mod tests {
                 credential: Some("a"),
                 model: "m",
                 origin: "main",
+                pricing: None,
             },
             request_span(),
         );
@@ -926,6 +939,7 @@ mod tests {
                     credential: Some("a"),
                     model: "m",
                     origin: "main",
+                    pricing: None,
                 },
                 request_span(),
             );
@@ -975,6 +989,7 @@ mod tests {
                     credential: Some("a"),
                     model: "m",
                     origin: "main",
+                    pricing: None,
                 },
                 request_span(),
             );
@@ -1003,6 +1018,7 @@ mod tests {
                     credential: None,
                     model: "claude-opus-5",
                     origin: "main",
+                    pricing: None,
                 },
                 request_span(),
             );
@@ -1038,6 +1054,7 @@ mod tests {
                     credential: Some("a"),
                     model: "m",
                     origin: "keepalive",
+                    pricing: None,
                 },
                 request_span(),
             );
@@ -1079,6 +1096,7 @@ mod tests {
                 credential: Some("a"),
                 model: "m",
                 origin: "main",
+                pricing: None,
             },
             request_span(),
         )
@@ -1211,6 +1229,7 @@ mod tests {
                 credential: Some("a"),
                 model: "m",
                 origin: "main",
+                pricing: None,
             },
             request_span(),
         )
@@ -1280,6 +1299,7 @@ mod tests {
                     credential: Some("a"),
                     model: "m",
                     origin: "main",
+                    pricing: None,
                 },
                 request_span(),
             )

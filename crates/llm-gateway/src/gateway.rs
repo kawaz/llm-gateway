@@ -920,6 +920,7 @@ impl<P: CredentialPersistence> Gateway<P> {
                     model,
                     // 自前で組んだ断りなので、消費したトークンは無い。
                     usage: None,
+                    pricing: None,
                     // 送っていないので、本文には触っていない。
                     cache_strategy: None,
                     origin: RequestOrigin::Unknown.as_str().to_owned(),
@@ -998,12 +999,14 @@ impl<P: CredentialPersistence> Gateway<P> {
                     if let Some(capture) = call.dump {
                         capture.adopt(call.sends.load(std::sync::atomic::Ordering::Acquire));
                     }
+                    let pricing = route.preset.metering().pricing(&model);
                     return Ok(Forwarded {
                         response: resp,
                         credential: route.credential.clone(),
                         route: route.name().to_owned(),
                         model,
                         usage,
+                        pricing,
                         cache_strategy,
                         origin: origin.as_str().to_owned(),
                         cache_ttl_secs,
@@ -1123,6 +1126,7 @@ impl<P: CredentialPersistence> Gateway<P> {
                 model,
                 // 断られた応答に usage は載らない (DR-0011)。
                 usage: None,
+                pricing: None,
                 cache_strategy: None,
                 origin: RequestOrigin::Unknown.as_str().to_owned(),
                 cache_ttl_secs: None,
@@ -1505,6 +1509,7 @@ impl<P: CredentialPersistence> Gateway<P> {
                 &kept.model,
                 RequestOrigin::Keepalive.as_str(),
                 usage,
+                route.preset.metering().pricing(&kept.model).as_ref(),
             );
         }
         let cache = events::Cache::of(usage.as_ref());
@@ -2711,6 +2716,13 @@ pub struct Forwarded {
     /// 作れるのは応答を出した provider だけなので、応答と一緒に持ち回る。
     /// 本文へ挟むのは受け取り口 ([`crate::exchange::observe`])。
     pub usage: Option<Box<dyn UsageObserver>>,
+    /// この応答を出した経路がこのモデルに当てる単価。経路の答えでない応答
+    /// (断り) と、単価の分からないモデルでは `None`。
+    ///
+    /// 積むときに 1 本ずつの単価の区分 (prompt の長さ) を判定するのに使う
+    /// ([`crate::stats::Stats::record`])。`usage` と同じく答えた provider が
+    /// 知っているもの (DR-0014 §4) なので、一緒に持ち回る。
+    pub pricing: Option<Pricing>,
     /// この本文へ効かせた prompt cache 戦略 (DR-0024)。規則に当たらなければ
     /// `None` で、本文には触っていない。
     pub cache_strategy: Option<CacheStrategy>,
@@ -3158,6 +3170,7 @@ content-length: {}\r\n{extra}connection: close\r\n\r\n{body}",
                 credential: forwarded.credential.as_ref().map(CredentialId::as_str),
                 model: &forwarded.model,
                 origin: &forwarded.origin,
+                pricing: forwarded.pricing.as_ref(),
             },
             tracing::Span::none(),
         )
@@ -6621,6 +6634,7 @@ routes = ["a", "a2", "b"]
             "claude-fable-5",
             RequestOrigin::Main.as_str(),
             &usage,
+            None,
         );
     }
 
@@ -7387,10 +7401,12 @@ models = ["claude-opus-5"]
         usage.set(TokenKind::input(), 1_000_000);
         let main = RequestOrigin::Main.as_str();
         gw.stats()
-            .record(now, Some("a"), "claude-opus-5", main, &usage);
-        gw.stats().record(now, None, "claude-opus-5", main, &usage);
+            .record(now, Some("a"), "claude-opus-5", main, &usage, None);
+        gw.stats()
+            .record(now, None, "claude-opus-5", main, &usage, None);
         // 単価表に無いモデルは、どの経路に聞いても値が付かない。
-        gw.stats().record(now, Some("a"), "who-knows", main, &usage);
+        gw.stats()
+            .record(now, Some("a"), "who-knows", main, &usage, None);
 
         let report = gw.stats_report(7, now);
         let day = report
@@ -7410,6 +7426,98 @@ models = ["claude-opus-5"]
             "does not emit a guessed amount"
         );
         assert_eq!(day.total_usd, Some(10.0), "the sum of only the priced rows");
+    }
+
+    /// prompt の長さで単価が変わるモデルでは、積むときに 1 本ずつ長い側かを
+    /// 分ける。転送した 1 本も、keepalive の自送信も同じ。
+    ///
+    /// 日次集計は足した数しか持たないので、どの 1 本がしきい値を超えていたかは
+    /// 後から取り戻せない。判定に要る単価は答えた経路の provider が知っている
+    /// ので、転送の結果 (`Forwarded::pricing`) と自送信の経路から渡す。渡し損ね
+    /// ると、長い 1 本が安い単価で計上される。
+    ///
+    /// Haiku 5.5 のしきい値は prompt 100,000 トークン。応答の usage は input 10 +
+    /// cache read 100,000 = 100,010 で、cache hit が大半でも超えている。
+    #[tokio::test]
+    async fn a_long_prompt_is_filed_apart_when_forwarded_and_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = FakeUpstream::start(|_, _| (200, body_with_cache(100_000, 0))).await;
+        let gw = Arc::new(
+            gateway(&format!(
+                r#"
+[stats]
+dir = "{}"
+
+[routes.a]
+provider = "anthropic"
+url = "{}"
+models = ["claude-haiku-5-5"]
+
+[[ns.default.routing]]
+models = ["claude-haiku-5-5"]
+routes = ["a"]
+
+[[ns.default.cache]]
+models = ["claude-haiku-5-5"]
+main = "keepalive"
+"#,
+                dir.path().display(),
+                up.url
+            ))
+            .await,
+        );
+
+        let mut body = request();
+        body["model"] = json!("claude-haiku-5-5");
+        body["tools"] = json!([{"name": "read"}]);
+        body["system"] = json!([{"type": "text", "text": "you are here"}]);
+        let forwarded = gw
+            .forward(
+                &ns(&gw),
+                NS,
+                Ingress {
+                    path: "/v1/messages",
+                    query: None,
+                    shape: RequestShape::Messages,
+                },
+                body.clone(),
+                vec![(crate::session::SESSION_HEADER.to_owned(), "s1".to_owned())],
+            )
+            .await
+            .unwrap();
+        assert!(
+            forwarded.pricing.is_some(),
+            "the route that answered names its price"
+        );
+        drain(&gw, forwarded).await;
+
+        let series = keepalive::Series {
+            session_id: "s1".to_owned(),
+            prefix: events::prefix(&body).unwrap(),
+        };
+        let kept = keepalive::store::Store::new(dir.path())
+            .load(&series)
+            .unwrap();
+        assert!(matches!(
+            gw.send_keepalive(&kept).await,
+            keepalive::Outcome::Sent(_)
+        ));
+
+        let today = crate::credential::time::local_date(now_unix());
+        let by_origin =
+            gw.stats().in_memory()[&today][crate::stats::NO_CREDENTIAL]["claude-haiku-5-5"].clone();
+        assert_eq!(
+            by_origin.len(),
+            2,
+            "{:?}",
+            by_origin.keys().collect::<Vec<_>>()
+        );
+        for (origin, counters) in by_origin.iter() {
+            assert_eq!(
+                counters.long_context, counters.tokens,
+                "{origin}: the whole request is billed at the long-context price"
+            );
+        }
     }
 
     /// 短い名前で指定できる。upstream には実際のモデル名で送る。
@@ -9768,6 +9876,7 @@ connection: close\r\n\r\n",
                 credential: forwarded.credential.as_ref().map(CredentialId::as_str),
                 model: &forwarded.model,
                 origin: &forwarded.origin,
+                pricing: forwarded.pricing.as_ref(),
             },
             tracing::Span::none(),
         )

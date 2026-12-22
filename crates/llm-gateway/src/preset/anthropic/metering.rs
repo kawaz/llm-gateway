@@ -1143,7 +1143,7 @@ mod tests {
         let pricing = AnthropicMetering.pricing("claude-opus-5").expect("priced");
 
         // opus-5 の input は $5 なので 1h 書き込み 100 万 = $10。
-        assert_eq!(pricing.cost(&usage), 10.0);
+        assert_eq!(pricing.cost(&usage, &TokenUsage::default()), 10.0);
     }
 
     /// 内訳と合計を二重に数えない。
@@ -1159,7 +1159,7 @@ mod tests {
         let pricing = AnthropicMetering.pricing("claude-opus-5").expect("priced");
 
         // 1h 40 万 x $10 + 5m 60 万 x $6.25 = $4 + $3.75。
-        assert_eq!(pricing.cost(&usage), 7.75);
+        assert_eq!(pricing.cost(&usage, &TokenUsage::default()), 7.75);
     }
 
     /// 内訳の無い記録は従来どおり 5m 単価で計算する。
@@ -1175,7 +1175,7 @@ mod tests {
         .expect("readable");
         let pricing = AnthropicMetering.pricing("claude-opus-5").expect("priced");
 
-        assert_eq!(pricing.cost(&usage), 6.25);
+        assert_eq!(pricing.cost(&usage, &TokenUsage::default()), 6.25);
     }
 
     /// usage を載せない content-type には observer を作らない。

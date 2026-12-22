@@ -35,7 +35,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::metering::{PricingSource, TokenKind, TokenUsage, round_usd};
+use crate::metering::{Pricing, PricingSource, TokenKind, TokenUsage, round_usd};
 
 /// 認証情報を持たない経路 (relay 型) の記録先。
 ///
@@ -53,13 +53,26 @@ pub struct Counters {
     /// 区分ごとのトークン数。provider 固有の区分もそのまま入る。
     #[serde(flatten)]
     pub tokens: TokenUsage,
+    /// `tokens` のうち、prompt が長くて高い単価に当たった 1 本の分 (内数)。
+    ///
+    /// 単価が 1 本ごとの prompt の長さで変わるモデルがある
+    /// ([`crate::metering::LongContext`])。どの 1 本が超えていたかは足した後の
+    /// `tokens` からは取り戻せないので、積むときに 1 本ずつ判定して分けておく。
+    /// 額は閲覧のたびに今の単価で出す (DR-0011) — 分けておくのはトークン数だけ。
+    ///
+    /// 1 本も当たっていなければ空で、ファイルにも欄ごと出ない。
+    #[serde(default, skip_serializing_if = "TokenUsage::is_empty")]
+    pub long_context: TokenUsage,
 }
 
 impl Counters {
-    /// 1 応答分を足す。
-    fn add(&mut self, usage: &TokenUsage) {
+    /// 1 応答分を足す。`long_context` はこの 1 本が長い prompt の単価に当たるか。
+    fn add(&mut self, usage: &TokenUsage, long_context: bool) {
         self.requests += 1;
         self.tokens.add_assign(usage);
+        if long_context {
+            self.long_context.add_assign(usage);
+        }
     }
 
     /// 別の集計を足し込む。ファイルをまたいで合わせるときや、閲覧側が
@@ -67,6 +80,7 @@ impl Counters {
     pub fn merge(&mut self, other: &Self) {
         self.requests += other.requests;
         self.tokens.add_assign(&other.tokens);
+        self.long_context.add_assign(&other.long_context);
     }
 }
 
@@ -86,6 +100,7 @@ impl<'de> Deserialize<'de> for Counters {
         struct Stored {
             requests: u64,
             tokens: BTreeMap<TokenKind, u64>,
+            long_context: TokenUsage,
             input_tokens: u64,
             output_tokens: u64,
             cache_creation_input_tokens: u64,
@@ -117,6 +132,7 @@ impl<'de> Deserialize<'de> for Counters {
         Ok(Self {
             requests: stored.requests,
             tokens,
+            long_context: stored.long_context,
         })
     }
 }
@@ -191,9 +207,10 @@ impl<'de> Deserialize<'de> for ByOrigin {
 
 /// 集計の器 ([`Counters`]) が持ちうる鍵。素性の語と重ならないので、
 /// 1 つでも見えたら「素性の無い頃の形」と決まる。
-const COUNTER_KEYS: [&str; 6] = [
+const COUNTER_KEYS: [&str; 7] = [
     "requests",
     "tokens",
+    "long_context",
     "input_tokens",
     "output_tokens",
     "cache_creation_input_tokens",
@@ -271,6 +288,11 @@ impl Stats {
     /// `origin` は出した側の 1 語 ([`crate::provider::RequestOrigin::as_str`]、
     /// DR-0029)。gateway 自身の自送信 (`keepalive`) を後から分けて読むための
     /// 軸で、単価には関わらない (単価はモデルまでで決まる)。
+    ///
+    /// `pricing` はこの 1 本を出した経路の単価。積むのはトークン数だけだが、
+    /// prompt の長さで単価が変わるモデルでは、この 1 本が高い側に当たるかを
+    /// ここで判定して分けておく ([`Counters::long_context`])。足した後では
+    /// 判定できないため。単価が分からなければ分けない。
     pub fn record(
         &self,
         at_secs: i64,
@@ -278,10 +300,12 @@ impl Stats {
         model: &str,
         origin: &str,
         usage: &TokenUsage,
+        pricing: Option<&Pricing>,
     ) {
         if usage.is_empty() {
             return;
         }
+        let long_context = pricing.is_some_and(|pricing| pricing.is_long_context(usage));
         let credential = credential.unwrap_or(NO_CREDENTIAL).to_owned();
         self.running
             .lock()
@@ -290,7 +314,7 @@ impl Stats {
             .or_default()
             .entry(model.to_owned())
             .or_default()
-            .add(usage);
+            .add(usage, long_context);
         self.inner.add(at_secs, |day| {
             day.entry(credential)
                 .or_default()
@@ -298,7 +322,7 @@ impl Stats {
                 .or_default()
                 .entry(origin.to_owned())
                 .or_default()
-                .add(usage);
+                .add(usage, long_context);
         });
     }
 
@@ -431,6 +455,10 @@ pub struct Report {
 ///
 /// 掛けるのは**単価を答えられた区分だけ**。provider が残した内訳や親区分の
 /// 部分集合は、単価を持たないので合計に重ならない。
+///
+/// 長い prompt の 1 本の分 ([`Counters::long_context`]) は、和とは別に渡して
+/// 高い側の単価で課金する。和だけを見て判定すると、短い 1 本の積み重ねが
+/// 高い単価になる。
 fn price(days: ByDate, pricing: &dyn PricingSource) -> (BTreeMap<String, Day>, Option<f64>) {
     let mut priced = BTreeMap::new();
     let mut grand: Option<f64> = None;
@@ -451,7 +479,9 @@ fn price(days: ByDate, pricing: &dyn PricingSource) -> (BTreeMap<String, Day>, O
                 };
                 for (origin, mut slice) in by_origin.0 {
                     // 金額は積んだままの数で出す。揃えるのはその後。
-                    let slice_usd = rates.as_ref().map(|rates| rates.cost(&slice.tokens));
+                    let slice_usd = rates
+                        .as_ref()
+                        .map(|rates| rates.cost(&slice.tokens, &slice.long_context));
                     if let Some(slice_usd) = slice_usd {
                         usd = Some(usd.unwrap_or(0.0) + slice_usd);
                     }
@@ -499,13 +529,18 @@ fn price(days: ByDate, pricing: &dyn PricingSource) -> (BTreeMap<String, Day>, O
 /// 引く相手は単価表が内訳として宣言した区分で、金額の計算
 /// ([`crate::metering::Pricing::cost`]) と同じ宣言を使う。数え方の規則を
 /// 2 か所に持たないため。
-fn to_fresh_input(counters: &mut Counters, rates: &crate::metering::Pricing) {
-    let input = TokenKind::input();
-    if counters.tokens.get(&input).is_none() {
-        return;
+///
+/// 長い prompt の 1 本の分 ([`Counters::long_context`]) も同じ規則で揃える。
+/// 行の数の内数なので、数え方が違うと内数にならない。
+fn to_fresh_input(counters: &mut Counters, rates: &Pricing) {
+    for tokens in [&mut counters.tokens, &mut counters.long_context] {
+        let input = TokenKind::input();
+        if tokens.get(&input).is_none() {
+            continue;
+        }
+        let fresh = rates.exclusive(tokens, &input);
+        tokens.set(input, fresh);
     }
-    let fresh = rates.exclusive(&counters.tokens, &input);
-    counters.tokens.set(input, fresh);
 }
 
 #[cfg(test)]
@@ -562,7 +597,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let before = stats(dir.path());
-            before.record(NOW, Some("a"), "m", MAIN, &tokens(1000, 1000));
+            before.record(NOW, Some("a"), "m", MAIN, &tokens(1000, 1000), None);
             before.flush().unwrap();
         }
         let s = stats(dir.path());
@@ -572,11 +607,11 @@ mod tests {
             "what an earlier process recorded is not counted"
         );
 
-        s.record(NOW - 86_400, Some("a"), "m", MAIN, &tokens(10, 1));
-        s.record(NOW, Some("a"), "m", "keepalive", &tokens(20, 2));
-        s.record(NOW, Some("a"), "n", MAIN, &tokens(5, 5));
-        s.record(NOW, Some("b"), "m", MAIN, &tokens(7, 7));
-        s.record(NOW, Some("a"), "m", MAIN, &TokenUsage::default());
+        s.record(NOW - 86_400, Some("a"), "m", MAIN, &tokens(10, 1), None);
+        s.record(NOW, Some("a"), "m", "keepalive", &tokens(20, 2), None);
+        s.record(NOW, Some("a"), "n", MAIN, &tokens(5, 5), None);
+        s.record(NOW, Some("b"), "m", MAIN, &tokens(7, 7), None);
+        s.record(NOW, Some("a"), "m", MAIN, &TokenUsage::default(), None);
 
         let a = s.running_totals("a");
         assert_eq!(a["m"].requests, 2, "the empty reading is not a request");
@@ -623,15 +658,15 @@ mod tests {
 
         // 時刻をミリ秒のまま積んでいた頃に出来たファイル。
         let stale = stats(dir.path());
-        stale.record(NOW_MS, Some("a"), "m", MAIN, &tokens(10, 5));
+        stale.record(NOW_MS, Some("a"), "m", MAIN, &tokens(10, 5), None);
         stale.flush().unwrap();
         let broken = dir.path().join(format!("{}.8402.json", local_date(NOW_MS)));
         assert!(broken.exists(), "the millisecond-dated file is there");
 
         // 同じ日には、秒で積んだ分が既にある。
         let sound = stats(dir.path());
-        sound.record(NOW, Some("a"), "m", MAIN, &tokens(1, 2));
-        sound.record(NOW, Some("b"), "m", MAIN, &tokens(7, 7));
+        sound.record(NOW, Some("a"), "m", MAIN, &tokens(1, 2), None);
+        sound.record(NOW, Some("b"), "m", MAIN, &tokens(7, 7), None);
         sound.flush().unwrap();
 
         let reopened = stats(dir.path());
@@ -673,8 +708,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
 
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(10, 5));
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(3, 1));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(10, 5), None);
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(3, 1), None);
 
         let counts = s.in_memory();
         let day = counts.values().next().expect("one day's worth");
@@ -695,8 +730,8 @@ mod tests {
         let mut usage = tokens(10, 5);
         usage.set(TokenKind::output_reasoning(), 4);
         usage.set("provider.batch_prediction", 3);
-        s.record(NOW, Some("a"), "m", MAIN, &usage);
-        s.record(NOW, Some("a"), "m", MAIN, &usage);
+        s.record(NOW, Some("a"), "m", MAIN, &usage, None);
+        s.record(NOW, Some("a"), "m", MAIN, &usage, None);
 
         let counts = s.in_memory();
         let c = &counts.values().next().unwrap()["a"]["m"][MAIN];
@@ -713,8 +748,15 @@ mod tests {
         let s = stats(dir.path());
 
         // haiku-4-5 は input $1 / 100 万トークン。
-        s.record(NOW, Some("a"), "m-cheap", MAIN, &tokens(1_000_000, 0));
-        s.record(NOW, Some("a"), "who-knows", MAIN, &tokens(1_000_000, 0));
+        s.record(NOW, Some("a"), "m-cheap", MAIN, &tokens(1_000_000, 0), None);
+        s.record(
+            NOW,
+            Some("a"),
+            "who-knows",
+            MAIN,
+            &tokens(1_000_000, 0),
+            None,
+        );
 
         let day = &s.report(7, NOW_MS, &Rates).days[&local_date(NOW)];
         let models = &day.credentials["a"];
@@ -749,9 +791,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
         // 認証情報を持たない経路の分も、同じ形で聞きに行く。
-        s.record(NOW, None, "m", MAIN, &tokens(1, 1));
+        s.record(NOW, None, "m", MAIN, &tokens(1, 1), None);
 
         let asked = Asked(StdMutex::new(Vec::new()));
         s.report(7, NOW_MS, &asked);
@@ -774,9 +816,16 @@ mod tests {
         let s = stats(dir.path());
 
         // 同じ日に、単価の分かるモデル 2 つと分からないモデル 1 つ。
-        s.record(NOW, Some("a"), "m-cheap", MAIN, &tokens(1_000_000, 0)); // $1
-        s.record(NOW, Some("b"), "m-rich", MAIN, &tokens(1_000_000, 0)); // $5
-        s.record(NOW, Some("b"), "who-knows", MAIN, &tokens(9_000_000, 0)); // 不明
+        s.record(NOW, Some("a"), "m-cheap", MAIN, &tokens(1_000_000, 0), None); // $1
+        s.record(NOW, Some("b"), "m-rich", MAIN, &tokens(1_000_000, 0), None); // $5
+        s.record(
+            NOW,
+            Some("b"),
+            "who-knows",
+            MAIN,
+            &tokens(9_000_000, 0),
+            None,
+        ); // 不明
 
         let report = s.report(7, NOW_MS, &Rates);
         assert_eq!(report.days[&local_date(NOW)].total_usd, Some(6.0));
@@ -789,7 +838,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
 
-        s.record(NOW, Some("a"), "who-knows", MAIN, &tokens(10, 5));
+        s.record(NOW, Some("a"), "who-knows", MAIN, &tokens(10, 5), None);
 
         let report = s.report(7, NOW_MS, &Rates);
         assert_eq!(report.days[&local_date(NOW)].total_usd, None);
@@ -806,7 +855,7 @@ mod tests {
         let mut usage = tokens(1_000_000, 1_000_000);
         usage.set(TokenKind::input_cache_creation(), 1_000_000);
         usage.set(TokenKind::input_cache_read(), 1_000_000);
-        s.record(NOW, Some("a"), "m-rich", MAIN, &usage);
+        s.record(NOW, Some("a"), "m-rich", MAIN, &usage, None);
 
         let day = &s.report(7, NOW_MS, &Rates).days[&local_date(NOW)];
         assert_eq!(day.credentials["a"]["m-rich"].usd, Some(36.75));
@@ -825,7 +874,7 @@ mod tests {
         usage.set(TokenKind::input(), 1_000_000);
         // input の内訳 (単価表に無い)。
         usage.set("input.long_context", 900_000);
-        s.record(NOW, Some("a"), "m-rich", MAIN, &usage);
+        s.record(NOW, Some("a"), "m-rich", MAIN, &usage, None);
 
         let entry = &s.report(7, NOW_MS, &Rates).days[&local_date(NOW)].credentials["a"]["m-rich"];
         assert_eq!(
@@ -848,8 +897,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
 
-        s.record(NOW, Some("a"), "m-rich", MAIN, &tokens(10, 5));
-        s.record(NOW, Some("a"), "who-knows", MAIN, &tokens(10, 5));
+        s.record(NOW, Some("a"), "m-rich", MAIN, &tokens(10, 5), None);
+        s.record(NOW, Some("a"), "who-knows", MAIN, &tokens(10, 5), None);
 
         let json = serde_json::to_value(s.report(7, NOW_MS, &Rates)).unwrap();
         let models = &json["days"][local_date(NOW)]["credentials"]["a"];
@@ -866,9 +915,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
 
-        s.record(NOW, Some("a"), "haiku", MAIN, &tokens(1, 1));
-        s.record(NOW, Some("a"), "opus", MAIN, &tokens(2, 2));
-        s.record(NOW, Some("b"), "haiku", MAIN, &tokens(4, 4));
+        s.record(NOW, Some("a"), "haiku", MAIN, &tokens(1, 1), None);
+        s.record(NOW, Some("a"), "opus", MAIN, &tokens(2, 2), None);
+        s.record(NOW, Some("b"), "haiku", MAIN, &tokens(4, 4), None);
 
         let counts = s.in_memory();
         let day = counts.values().next().unwrap();
@@ -883,7 +932,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
 
-        s.record(NOW, None, "m", MAIN, &tokens(7, 3));
+        s.record(NOW, None, "m", MAIN, &tokens(7, 3), None);
 
         let counts = s.in_memory();
         assert_eq!(
@@ -901,7 +950,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
 
-        s.record(NOW, Some("a"), "m", MAIN, &TokenUsage::default());
+        s.record(NOW, Some("a"), "m", MAIN, &TokenUsage::default(), None);
 
         assert!(s.in_memory().is_empty());
     }
@@ -912,9 +961,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
 
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
         // 地方時に依らず日付が変わる距離。
-        s.record(NOW + 2 * 86_400, Some("a"), "m", MAIN, &tokens(2, 2));
+        s.record(NOW + 2 * 86_400, Some("a"), "m", MAIN, &tokens(2, 2), None);
 
         let counts = s.in_memory();
         assert_eq!(counts.len(), 2, "split into 2 days: {counts:?}");
@@ -931,8 +980,8 @@ mod tests {
             let s = stats(dir.path());
             let mut usage = tokens(10, 5);
             usage.set("provider.batch_prediction", 2);
-            s.record(NOW, Some("a"), "m", MAIN, &usage);
-            s.record(NOW, None, "m", MAIN, &tokens(1, 2));
+            s.record(NOW, Some("a"), "m", MAIN, &usage, None);
+            s.record(NOW, None, "m", MAIN, &tokens(1, 2), None);
             s.flush().unwrap();
             s.in_memory()
         };
@@ -958,7 +1007,7 @@ mod tests {
         let s = stats(dir.path());
         let mut usage = tokens(18, 16);
         usage.set(TokenKind::input_cache_read(), 3);
-        s.record(NOW, Some("a"), "m", MAIN, &usage);
+        s.record(NOW, Some("a"), "m", MAIN, &usage, None);
         s.flush().unwrap();
 
         let raw = std::fs::read_to_string(s.path_of(&local_date(NOW))).unwrap();
@@ -984,13 +1033,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let s = stats(dir.path());
-            s.record(NOW, Some("a"), "m", MAIN, &tokens(10, 5));
+            s.record(NOW, Some("a"), "m", MAIN, &tokens(10, 5), None);
             s.flush().unwrap();
         }
 
         let s = stats(dir.path());
         s.restore(NOW);
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
         s.flush().unwrap();
 
         let s = stats(dir.path());
@@ -1011,9 +1060,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
 
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(10, 5));
-        s.record(NOW, Some("a"), "m", "keepalive", &tokens(1, 1));
-        s.record(NOW, Some("a"), "m", "keepalive", &tokens(2, 2));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(10, 5), None);
+        s.record(NOW, Some("a"), "m", "keepalive", &tokens(1, 1), None);
+        s.record(NOW, Some("a"), "m", "keepalive", &tokens(2, 2), None);
 
         let counts = s.in_memory();
         let by_origin = &counts[&local_date(NOW)]["a"]["m"];
@@ -1061,13 +1110,14 @@ mod tests {
         let s = stats(dir.path());
 
         // m-cheap は input $1 / 100 万トークン。
-        s.record(NOW, Some("a"), "m-cheap", MAIN, &tokens(3_000_000, 0));
+        s.record(NOW, Some("a"), "m-cheap", MAIN, &tokens(3_000_000, 0), None);
         s.record(
             NOW,
             Some("a"),
             "m-cheap",
             "keepalive",
             &tokens(1_000_000, 0),
+            None,
         );
 
         let day = &s.report(7, NOW_MS, &Rates).days[&local_date(NOW)];
@@ -1090,7 +1140,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
 
-        s.record(NOW, Some("a"), "who-knows", "keepalive", &tokens(10, 5));
+        s.record(
+            NOW,
+            Some("a"),
+            "who-knows",
+            "keepalive",
+            &tokens(10, 5),
+            None,
+        );
 
         let day = &s.report(7, NOW_MS, &Rates).days[&local_date(NOW)];
         let entry = &day.credentials["a"]["who-knows"];
@@ -1108,11 +1165,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let other = Stats::new(dir.path(), "8401");
-            other.record(NOW, Some("a"), "m", "keepalive", &tokens(100, 50));
+            other.record(NOW, Some("a"), "m", "keepalive", &tokens(100, 50), None);
             other.flush().unwrap();
         }
         let s = stats(dir.path());
-        s.record(NOW, Some("a"), "m", "keepalive", &tokens(1, 2));
+        s.record(NOW, Some("a"), "m", "keepalive", &tokens(1, 2), None);
 
         let report = s.report(7, NOW_MS, &Rates);
         let entry = &report.days[&local_date(NOW)].credentials["a"]["m"];
@@ -1161,7 +1218,7 @@ mod tests {
 
         let s = stats(dir.path());
         s.restore(NOW);
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
         s.flush().unwrap();
 
         let saved: serde_json::Value =
@@ -1198,7 +1255,7 @@ mod tests {
         let mut usage = tokens(1_000_000, 1_000_000);
         usage.set(TokenKind::input_cache_creation(), 1_000_000);
         usage.set(TokenKind::input_cache_read(), 1_000_000);
-        s.record(NOW, Some("normalized"), "m-rich", MAIN, &usage);
+        s.record(NOW, Some("normalized"), "m-rich", MAIN, &usage, None);
 
         let day = &s.report(7, NOW_MS, &Rates).days[&local_date(NOW)];
         let legacy = day.credentials["legacy"]["m-rich"].usd;
@@ -1216,8 +1273,8 @@ mod tests {
     fn each_day_gets_its_own_file() {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
-        s.record(NOW + 2 * 86_400, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
+        s.record(NOW + 2 * 86_400, Some("a"), "m", MAIN, &tokens(1, 1), None);
         s.flush().unwrap();
 
         let mut names: Vec<String> = std::fs::read_dir(dir.path())
@@ -1243,7 +1300,7 @@ mod tests {
     fn an_unchanged_aggregate_is_not_rewritten() {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
         s.flush().unwrap();
 
         let path = s.path_of(&local_date(NOW));
@@ -1262,12 +1319,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let other = Stats::new(dir.path(), "8401");
-            other.record(NOW, Some("a"), "m", MAIN, &tokens(100, 50));
+            other.record(NOW, Some("a"), "m", MAIN, &tokens(100, 50), None);
             other.flush().unwrap();
         }
 
         let s = stats(dir.path());
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 2));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 2), None);
 
         let report = s.report(7, NOW_MS, &Rates);
         let c = &report.days[&local_date(NOW)].credentials["a"]["m"].counters;
@@ -1283,7 +1340,7 @@ mod tests {
     fn flushed_counts_are_not_counted_twice() {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(10, 5));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(10, 5), None);
         s.flush().unwrap();
 
         let c = &s.report(7, NOW_MS, &Rates).days[&local_date(NOW)].credentials["a"]["m"].counters;
@@ -1296,7 +1353,7 @@ mod tests {
     fn unflushed_counts_show_up_in_the_report() {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(3, 4));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(3, 4), None);
 
         let c = &s.report(7, NOW_MS, &Rates).days[&local_date(NOW)].credentials["a"]["m"].counters;
         assert_eq!(output_of(c), 4, "visible without waiting for a save");
@@ -1307,8 +1364,8 @@ mod tests {
     fn the_report_can_be_narrowed_to_recent_days() {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
-        s.record(NOW - 10 * 86_400, Some("a"), "m", MAIN, &tokens(1, 1));
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(2, 2));
+        s.record(NOW - 10 * 86_400, Some("a"), "m", MAIN, &tokens(1, 1), None);
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(2, 2), None);
 
         let recent = s.report(7, NOW_MS, &Rates);
         assert_eq!(
@@ -1328,8 +1385,8 @@ mod tests {
     fn one_day_means_today() {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
-        s.record(NOW - 86_400, Some("a"), "m", MAIN, &tokens(1, 1));
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(NOW - 86_400, Some("a"), "m", MAIN, &tokens(1, 1), None);
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
 
         let today = s.report(1, NOW_MS, &Rates);
         assert_eq!(today.days.len(), 1, "{:?}", today.days);
@@ -1355,7 +1412,7 @@ mod tests {
         std::fs::write(dir.path().join("broken.8401.json"), "{ not json").unwrap();
 
         let s = stats(dir.path());
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
 
         let report = s.report(7, NOW_MS, &Rates);
         assert_eq!(report.days.len(), 1, "only its own: {:?}", report.days);
@@ -1383,7 +1440,7 @@ mod tests {
     fn a_listen_address_becomes_a_usable_name() {
         let dir = tempfile::tempdir().unwrap();
         let s = Stats::new(dir.path(), "127.0.0.1:8402");
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
         s.flush().unwrap();
 
         let names: Vec<String> = std::fs::read_dir(dir.path())
@@ -1414,8 +1471,8 @@ mod tests {
         let old = NOW - 10 * 86_400;
         {
             let s = stats(dir.path());
-            s.record(old, Some("a"), "m", MAIN, &tokens(100, 50));
-            s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 2));
+            s.record(old, Some("a"), "m", MAIN, &tokens(100, 50), None);
+            s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 2), None);
             s.flush().unwrap();
         }
 
@@ -1443,14 +1500,14 @@ mod tests {
         let old = NOW - 10 * 86_400;
         {
             let s = stats(dir.path());
-            s.record(old, Some("a"), "m", MAIN, &tokens(100, 50));
+            s.record(old, Some("a"), "m", MAIN, &tokens(100, 50), None);
             s.flush().unwrap();
         }
 
         let s = stats(dir.path());
         s.restore(NOW);
         // 時計が巻き戻った等で、載せていない日へ積む。
-        s.record(old, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(old, Some("a"), "m", MAIN, &tokens(1, 1), None);
         s.flush().unwrap();
 
         let s = stats(dir.path());
@@ -1471,15 +1528,15 @@ mod tests {
         let s = stats(dir.path());
         let yesterday = NOW - 86_400;
 
-        s.record(yesterday, Some("a"), "m", MAIN, &tokens(1, 1));
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(yesterday, Some("a"), "m", MAIN, &tokens(1, 1), None);
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
         s.flush().unwrap();
 
         let old_path = s.path_of(&local_date(yesterday));
         let before = std::fs::metadata(&old_path).unwrap().modified().unwrap();
 
         // 当日だけ積んで、もう一度落とす。
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(2, 2));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(2, 2), None);
         s.flush().unwrap();
 
         let after = std::fs::metadata(&old_path).unwrap().modified().unwrap();
@@ -1499,7 +1556,7 @@ mod tests {
         std::fs::write(&blocked, "not a directory").unwrap();
 
         let s = Stats::new(&blocked, "8402");
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
         assert!(s.flush().is_err(), "fails because it cannot write");
 
         // 目印が残っているので、書ける状態になれば落ちる。
@@ -1521,7 +1578,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = std::sync::Arc::new(stats(dir.path()));
         for i in 0..50 {
-            s.record(NOW, Some("a"), "m", MAIN, &tokens(i, i));
+            s.record(NOW, Some("a"), "m", MAIN, &tokens(i, i), None);
         }
 
         let handles: Vec<_> = (0..8)
@@ -1529,7 +1586,7 @@ mod tests {
                 let s = std::sync::Arc::clone(&s);
                 std::thread::spawn(move || {
                     for _ in 0..20 {
-                        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
+                        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
                         s.flush().unwrap();
                     }
                 })
@@ -1575,7 +1632,7 @@ mod tests {
     fn an_extreme_day_count_does_not_overflow() {
         let dir = tempfile::tempdir().unwrap();
         let s = stats(dir.path());
-        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1));
+        s.record(NOW, Some("a"), "m", MAIN, &tokens(1, 1), None);
 
         for days in [1, usize::MAX] {
             let report = s.report(days, NOW_MS, &Rates);
@@ -1609,16 +1666,16 @@ mod tests {
         let mut total = tokens(1_000, 50);
         total.set(TokenKind::input_cache_read(), 600);
         total.set(TokenKind::input_cache_creation(), 100);
-        s.record(NOW, Some("o"), "gpt-6-sol", MAIN, &total);
-        s.record(NOW, Some("o"), "gpt-6-sol", "sub", &total);
+        s.record(NOW, Some("o"), "gpt-6-sol", MAIN, &total, None);
+        s.record(NOW, Some("o"), "gpt-6-sol", "sub", &total, None);
         // サブスク経路の行は cache write に単価が無いが、数としては引く。
-        s.record(NOW, Some("o"), "gpt-5.4", MAIN, &total);
+        s.record(NOW, Some("o"), "gpt-5.4", MAIN, &total, None);
         // cache を含まない数で積む upstream の行。
         let mut fresh = tokens(1_000, 50);
         fresh.set(TokenKind::input_cache_read(), 600);
         fresh.set(TokenKind::input_cache_creation(), 100);
-        s.record(NOW, Some("c"), "claude-opus-5", MAIN, &fresh);
-        s.record(NOW, Some("x"), "who-knows", MAIN, &total);
+        s.record(NOW, Some("c"), "claude-opus-5", MAIN, &fresh, None);
+        s.record(NOW, Some("x"), "who-knows", MAIN, &total, None);
 
         let day = &s.report(7, NOW_MS, &Table).days[&local_date(NOW)];
         let gpt = &day.credentials["o"]["gpt-6-sol"];
@@ -1633,7 +1690,7 @@ mod tests {
         );
         let expected = crate::preset::pricing::for_model("gpt-6-sol")
             .unwrap()
-            .cost(&total);
+            .cost(&total, &TokenUsage::default());
         assert_eq!(
             gpt.origins[MAIN].usd,
             Some(expected),
@@ -1648,7 +1705,8 @@ mod tests {
         assert_eq!(claude.input_basis, InputBasis::Fresh);
         assert_eq!(
             claude.usd,
-            crate::preset::pricing::for_model("claude-opus-5").map(|p| p.cost(&fresh))
+            crate::preset::pricing::for_model("claude-opus-5")
+                .map(|p| p.cost(&fresh, &TokenUsage::default()))
         );
 
         let unknown = &day.credentials["x"]["who-knows"];
@@ -1661,6 +1719,218 @@ mod tests {
         let raw = std::fs::read_to_string(s.path_of(&local_date(NOW))).unwrap();
         let raw: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(raw["o"]["gpt-6-sol"][MAIN]["tokens"]["input"], 1_000);
+    }
+
+    // ---------- prompt の長さで切り替わる単価 ----------
+    //
+    // 単価が 1 本ごとの prompt の長さで変わるモデル (Haiku 5.5 は prompt 100,000
+    // トークン超で 5 倍) では、日次の和からどの 1 本が超えていたかを取り戻せない。
+    // 積むときに 1 本ずつ判定して、超えた 1 本の分を内数 (`long_context`) として
+    // 分けておき、額は閲覧のたびに今の単価で出す (トークン数だけを持つ形は
+    // 変えない)。
+
+    /// Haiku 5.5 の 1 本。input だけで prompt の長さを決める。
+    fn haiku_request(input: u64) -> TokenUsage {
+        tokens(input, 1_000)
+    }
+
+    /// 超えた 1 本だけが内数に入り、額はそれぞれの単価で出る。
+    ///
+    /// 60,000 の 1 本が 3 本 (和 180,000) と 100,002 の 1 本。和で判定すると
+    /// 全部が高い側、判定を捨てると全部が安い側になる。
+    ///
+    /// - 安い 3 本: input 180,000 x $0.10 + output 3,000 x $0.50 = $0.0195
+    /// - 長い 1 本: input 100,002 x $0.50 + output 1,000 x $2.50 = $0.052501
+    /// - 日の合計は $0.072001
+    #[test]
+    fn only_the_long_request_is_filed_as_long_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = stats(dir.path());
+        let haiku = crate::preset::pricing::for_model("claude-haiku-5-5");
+        for _ in 0..3 {
+            s.record(
+                NOW,
+                Some("a"),
+                "claude-haiku-5-5",
+                MAIN,
+                &haiku_request(60_000),
+                haiku.as_ref(),
+            );
+        }
+        let long = haiku_request(100_002);
+        s.record(
+            NOW,
+            Some("a"),
+            "claude-haiku-5-5",
+            "keepalive",
+            &long,
+            haiku.as_ref(),
+        );
+
+        let stored = &s.in_memory()[&local_date(NOW)]["a"]["claude-haiku-5-5"];
+        assert!(stored[MAIN].long_context.is_empty(), "60,000 is not long");
+        assert_eq!(stored["keepalive"].long_context, long);
+
+        let day = &s.report(7, NOW_MS, &Table).days[&local_date(NOW)];
+        let row = &day.credentials["a"]["claude-haiku-5-5"];
+        assert_eq!(row.origins[MAIN].usd, Some(0.0195));
+        assert_eq!(row.origins["keepalive"].usd, Some(0.052501));
+        assert_eq!(day.total_usd, Some(0.072001));
+        assert_eq!(
+            row.counters.long_context, long,
+            "the row carries the share too"
+        );
+    }
+
+    /// 単価が分からないまま積んだ 1 本は分けない。
+    ///
+    /// 判定にはしきい値が要る。単価表に無いモデル (または単価を渡せない経路) で
+    /// 分けると、推測で単価の区分を決めることになる。
+    #[test]
+    fn nothing_is_filed_apart_without_a_price() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = stats(dir.path());
+        s.record(
+            NOW,
+            Some("a"),
+            "claude-haiku-5-5",
+            MAIN,
+            &haiku_request(500_000),
+            None,
+        );
+        assert!(
+            s.in_memory()[&local_date(NOW)]["a"]["claude-haiku-5-5"][MAIN]
+                .long_context
+                .is_empty()
+        );
+    }
+
+    /// 分けた内数はファイルに残り、読み戻しと書き手をまたいだ合算でも足される。
+    ///
+    /// ファイルが正本で作り直せない (DR-0011)。落として読み戻した後に内数が
+    /// 消えると、長い 1 本が安い単価で計上し直される。1 本も当たっていない
+    /// 集計には欄を出さない (内数を知らない頃のファイルと同じ形のまま)。
+    #[test]
+    fn the_long_context_share_survives_the_file_and_other_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let haiku = crate::preset::pricing::for_model("claude-haiku-5-5");
+        let long = haiku_request(200_000);
+
+        let mine = stats(dir.path());
+        mine.record(
+            NOW,
+            Some("a"),
+            "claude-haiku-5-5",
+            MAIN,
+            &long,
+            haiku.as_ref(),
+        );
+        mine.record(
+            NOW,
+            Some("a"),
+            "claude-haiku-5-5",
+            "sub",
+            &haiku_request(10),
+            haiku.as_ref(),
+        );
+        mine.flush().unwrap();
+        let other = Stats::new(dir.path(), "8401");
+        other.record(
+            NOW,
+            Some("a"),
+            "claude-haiku-5-5",
+            MAIN,
+            &long,
+            haiku.as_ref(),
+        );
+        other.flush().unwrap();
+
+        let raw = std::fs::read_to_string(mine.path_of(&local_date(NOW))).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let model = &raw["a"]["claude-haiku-5-5"];
+        assert_eq!(model[MAIN]["long_context"]["tokens"]["input"], 200_000);
+        assert!(
+            model["sub"].get("long_context").is_none(),
+            "no field when nothing was long: {model}"
+        );
+
+        let reopened = stats(dir.path());
+        reopened.restore(NOW);
+        assert_eq!(
+            reopened.in_memory()[&local_date(NOW)]["a"]["claude-haiku-5-5"][MAIN].long_context,
+            long
+        );
+
+        let row = &reopened.report(7, NOW_MS, &Table).days[&local_date(NOW)].credentials["a"]["claude-haiku-5-5"];
+        let mut both = long.clone();
+        both.add_assign(&long);
+        assert_eq!(
+            row.origins[MAIN].counters.long_context, both,
+            "both writers' shares add up"
+        );
+    }
+
+    /// 内数を知らない頃のファイルは、内数が空として読む (全部が安い側)。
+    #[test]
+    fn a_file_without_the_share_reads_as_none_long() {
+        let counters: Counters =
+            serde_json::from_value(serde_json::json!({"requests": 1, "tokens": {"input": 5}}))
+                .unwrap();
+        assert!(counters.long_context.is_empty());
+        assert_eq!(counters.tokens.get(&TokenKind::input()), Some(5));
+    }
+
+    /// 内数の `input` も行と同じく cache でない入力に揃える (DR-0029)。
+    ///
+    /// 行の `input` だけを揃えると、内数のほうが行より大きく見える。
+    /// `input` を cache 込みの総数で返す upstream の形 (cache read → input の
+    /// 内訳の宣言) で、長い 1 本 (総数 2,000、うち cache read 1,500) を積む。
+    #[test]
+    fn the_long_context_input_is_reported_without_cached_tokens() {
+        struct Total;
+
+        impl PricingSource for Total {
+            fn pricing(&self, _credential: &str, _model: &str) -> Option<Pricing> {
+                Some(total_input_pricing())
+            }
+        }
+
+        fn total_input_pricing() -> Pricing {
+            Pricing {
+                rates: BTreeMap::from([(TokenKind::input(), 1.0)]),
+                refines: BTreeMap::from([(TokenKind::input_cache_read(), TokenKind::input())]),
+                long_context: Some(crate::metering::LongContext {
+                    prompt_over: 1_000,
+                    rates: BTreeMap::from([(TokenKind::input(), 2.0)]),
+                }),
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = stats(dir.path());
+        let mut usage = tokens(2_000, 0);
+        usage.set(TokenKind::input_cache_read(), 1_500);
+        s.record(
+            NOW,
+            Some("a"),
+            "m",
+            MAIN,
+            &usage,
+            Some(&total_input_pricing()),
+        );
+
+        let row = &s.report(7, NOW_MS, &Total).days[&local_date(NOW)].credentials["a"]["m"];
+        assert_eq!(input_of(&row.counters), 500);
+        assert_eq!(
+            row.counters.long_context.get(&TokenKind::input()),
+            Some(500)
+        );
+        assert_eq!(
+            row.counters
+                .long_context
+                .get(&TokenKind::input_cache_read()),
+            Some(1_500)
+        );
     }
 
     /// 欄を持たない報告 (揃える前の gateway が返したもの) は、揃っていない

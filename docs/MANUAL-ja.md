@@ -688,6 +688,8 @@ curl -sS --unix-socket "$SOCK" 'http://localhost/llm-gateway/stats?days=3'
 
 `input` は cache を読み書きしなかった入力だけを数える (`input_basis: "fresh"`)。cache の読み出し・書き込みはそれぞれの数 (`input.cache_read` / `input.cache_creation`) にある。upstream によっては `input` を cache 分込みの総数で返すため、ファイルには upstream の数のまま積み、gateway が答えるときに cache 分を引いて揃える。引く相手は USD の計算と同じ単価表の内訳の宣言。単価表に無いモデルは揃えられないので、`input` を積んだ数のまま出し `input_basis: "as_recorded"` を付ける (cache 分を含むことがある)。`llm-gateway stats` ではその欄と、それを足し込んだ合計の欄に `*` が付き、表の下に脚注が出る。
 
+単価が 1 本ごとの prompt の長さで変わるモデル (Haiku 5.5 は prompt が 100,000 トークンを超えた 1 本が全区分 5 倍) では、超えた 1 本の分が行と素性の内訳に `long_context` として載る (行の数の内数。形は `{"tokens": {...}}` で、`input` は行と同じく cache でない入力)。USD はこの内数を高い側の単価で、残りを通常の単価で出す。prompt の長さは input + cache read + cache write で、ちょうどしきい値の 1 本は通常の単価。判定は gateway が 1 本を積むときに行い、どちらの側に積んだかはファイルに残る (単価の改定は過去日にも遡って効くが、しきい値の改定と、単価表に行が無かった頃に積んだ分は遡らない)。1 本も超えていなければ欄は出ない。
+
 #### 枠の利用率の推移 (ファイル)
 
 日次集計と同じ `[stats] dir` の下の `usage-history/<YYYY-MM-DD>.<書き手>.jsonl` に、枠 (応答ヘッダの `5h` / `7d` の窓、枠照会 API が返すモデル別の枠など) の利用率が動くたびに 1 行が追記される (DR-0044)。HTTP の口は無く、ファイルを直接読む。日付は観測時刻の地方時、書き手は待ち受け先で、書くのは日次集計と同じ 60 秒の保存の周回と終了時。古い日のファイルは消さない (手で消してもよい)。

@@ -1009,6 +1009,7 @@ async fn forward<P: CredentialPersistence + 'static>(
                         credential: forwarded.credential.as_ref().map(CredentialId::as_str),
                         model: &forwarded.model,
                         origin: &forwarded.origin,
+                        pricing: forwarded.pricing.as_ref(),
                     },
                     span.clone(),
                 )
@@ -4169,6 +4170,95 @@ routes = ["a"]
             }),
             "{report}"
         );
+    }
+
+    /// prompt の長さで単価が変わるモデルは、1 本ずつどちらの単価かを分けて積み、
+    /// 額もそれぞれの単価で出す。
+    ///
+    /// Haiku 5.5 の公式の料金表 (2026-12-22): prompt (input + cache read + cache
+    /// write) が 100,000 トークンまでの 1 本は input $0.10 / output $0.50、超えた
+    /// 1 本は input $0.50 / cache read $0.05 / output $2.50 (100 万トークンあたり)。
+    ///
+    /// - 1 本目: input 100,000 ちょうど。超えていないので安い側。
+    ///   $0.01 + output 1,000 x $0.50 = $0.0105
+    /// - 2 本目: input 40,010 + cache read 60,000 = 100,010。cache hit が大半でも
+    ///   超えているので、cache read も output も高い側。
+    ///   $0.020005 + $0.003 + output 1,000 x $2.50 = $0.025505
+    ///
+    /// 2 本を足した数 (prompt 200,010) で判定すると 1 本目まで高い側になる。
+    /// 受け口が転送の結果に添えた単価を集計へ渡していないと、2 本目も安い側に
+    /// なる。どちらも合計が $0.036005 からずれる。
+    #[tokio::test]
+    async fn a_long_prompt_is_priced_per_request() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let upstream = fake_upstream({
+            let calls = Arc::clone(&calls);
+            move || {
+                let usage = match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => r#"{"input_tokens":100000,"output_tokens":1000}"#,
+                    _ => {
+                        r#"{"input_tokens":40010,"output_tokens":1000,"cache_read_input_tokens":60000}"#
+                    }
+                };
+                (
+                    200,
+                    format!(r#"{{"type":"message","content":[],"usage":{usage}}}"#),
+                    vec![("content-type".into(), "application/json".into())],
+                )
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve_with_default_ns(&format!(
+            r#"
+{}
+[routes.a]
+provider = "anthropic"
+url = "{upstream}"
+models = ["claude-haiku-5-5"]
+
+[[ns.default.routing]]
+models = ["claude-haiku-5-5"]
+routes = ["a"]
+"#,
+            stats_dir(dir.path())
+        ))
+        .await;
+
+        for _ in 0..2 {
+            let resp = authed(
+                reqwest::Client::new()
+                    .post(format!("{base}/v1/messages"))
+                    .json(&json!({
+                        "model": "claude-haiku-5-5",
+                        "max_tokens": 8,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    })),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), 200);
+            // 本文を読み切って、集計が確定するまで待つ。
+            let _ = resp.text().await.unwrap();
+        }
+
+        let report: Value = reqwest::get(format!("{base}/llm-gateway/stats"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let row = &report["days"].as_object().unwrap().values().next().unwrap()["credentials"]["-"]
+            ["claude-haiku-5-5"];
+        assert_eq!(row["requests"], 2, "{report}");
+        assert_eq!(
+            row["long_context"],
+            json!({"tokens": {"input": 40010, "output": 1000, "input.cache_read": 60000}}),
+            "only the second request is the long-context share: {report}"
+        );
+        assert_eq!(row["usd"], json!(0.036005), "{report}");
     }
 
     /// SSE でも集計され、流れるバイト列は変わらない。

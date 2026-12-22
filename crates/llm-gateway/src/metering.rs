@@ -107,6 +107,22 @@ impl TokenUsage {
             *self.tokens.entry(kind.clone()).or_default() += count;
         }
     }
+
+    /// 内数として分けた分 (`share`) を区分ごとに引いた残り。
+    ///
+    /// 0 まで減った区分は欄ごと落とす。`share` の方が多い区分も 0 で止める
+    /// (観測値は upstream 任せで、負の数を作らない)。
+    fn without(&self, share: &Self) -> Self {
+        let tokens = self
+            .tokens
+            .iter()
+            .filter_map(|(kind, count)| {
+                let rest = count.saturating_sub(share.get(kind).unwrap_or(0));
+                (rest > 0).then(|| (kind.clone(), rest))
+            })
+            .collect();
+        Self { tokens }
+    }
 }
 
 /// トークン区分ごとの USD / 100 万トークン。
@@ -120,19 +136,88 @@ pub struct Pricing {
     /// ([`Self::billable`])。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub refines: BTreeMap<TokenKind, TokenKind>,
+    /// prompt が長い 1 本に当てる単価。prompt の長さで単価を変えないモデルは `None`。
+    ///
+    /// 内訳の宣言 ([`Self::refines`]) は `rates` と共通で使う。課金の区分の
+    /// 重なり方は upstream の数え方で決まり、単価の高低では変わらないため。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<LongContext>,
+}
+
+/// prompt の長さで切り替わる単価 (upstream の料金表で「long context」と呼ばれる値付け)。
+///
+/// 判定は **1 本ごと**。prompt の長さは cache の読み書きを含む入力の全量
+/// ([`Pricing::prompt_tokens`]) で、しきい値を超えた 1 本はその全区分
+/// (cache 分と output も) にこちらの単価が当たる。前後の 1 本の単価には
+/// 影響しない。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LongContext {
+    /// この数を**超えた** prompt に当てる。ちょうどこの数の 1 本は `rates` の側。
+    pub prompt_over: u64,
+    /// 区分ごとの USD / 100 万トークン。
+    pub rates: BTreeMap<TokenKind, f64>,
 }
 
 impl Pricing {
-    /// 単価を持つ区分だけを課金する。
+    /// 積んだ usage の額。
     ///
-    /// usage に provider 固有の内訳や親区分の subset が同居していても、単価表へ
-    /// 明示していない区分は合計へ入らない。重複しない課金軸の選択は provider の
-    /// Metering がこの map を組み立てる時点で行う。
-    pub fn cost(&self, usage: &TokenUsage) -> f64 {
-        let usd = self.rates.iter().fold(0.0, |total, (kind, rate)| {
-            total + self.billable(usage, kind) as f64 * rate / 1_000_000.0
-        });
+    /// `usage` は 1 本でも何本分の和でもよい。`long_context` はそのうち
+    /// 長い prompt の単価に当たる 1 本の分 (内数) で、そこだけ
+    /// [`LongContext::rates`] で、残りは [`Self::rates`] で課金する。1 本分の
+    /// usage なら、[`Self::is_long_context`] が真のときに `usage` 自身を、偽なら
+    /// 空を渡す。
+    ///
+    /// 分けた数を引数で受けるのは、何本分かを足した後の usage からは、どの
+    /// 1 本がしきい値を超えていたかを取り戻せないため。和の prompt の長さで
+    /// 判定すると、しきい値に遠く届かない 1 本の積み重ねが高い単価になる。
+    ///
+    /// 長い prompt の単価を持たない行では、`long_context` も `rates` で課金する
+    /// (単価表から区分が消えたら、記録に分けてあった分も今の表どおりになる)。
+    ///
+    /// 単価を持つ区分だけを課金する。usage に provider 固有の内訳や親区分の
+    /// subset が同居していても、単価表へ明示していない区分は合計へ入らない。
+    /// 重複しない課金軸の選択は provider の Metering がこの map を組み立てる
+    /// 時点で行う。
+    pub fn cost(&self, usage: &TokenUsage, long_context: &TokenUsage) -> f64 {
+        let usd = match &self.long_context {
+            Some(tier) => {
+                self.cost_at(&self.rates, &usage.without(long_context))
+                    + self.cost_at(&tier.rates, long_context)
+            }
+            None => self.cost_at(&self.rates, usage),
+        };
         round_usd(usd)
+    }
+
+    /// この 1 本が長い prompt の単価に当たるか。
+    ///
+    /// しきい値を超えたら真で、ちょうどしきい値の 1 本は偽 (「over 100,000
+    /// tokens」)。prompt の長さで単価を変えないモデルでは常に偽。
+    pub fn is_long_context(&self, usage: &TokenUsage) -> bool {
+        self.long_context
+            .as_ref()
+            .is_some_and(|tier| self.prompt_tokens(usage) > tier.prompt_over)
+    }
+
+    /// 1 本の prompt の長さ。cache の読み出しと書き込みを含む入力の全量。
+    ///
+    /// `input` が cache 分を含むかどうかは upstream で違うので、内訳の宣言
+    /// ([`Self::exclusive`]) で cache でない入力に揃えてから cache の読み書きを
+    /// 足す。cache 込みの総数を返す upstream では総数そのものになり、含まない
+    /// upstream では 3 つの和になる。cache write の TTL 別の内訳は
+    /// `input.cache_creation` の内数なので足さない。
+    pub fn prompt_tokens(&self, usage: &TokenUsage) -> u64 {
+        let count = |kind: TokenKind| usage.get(&kind).unwrap_or(0);
+        self.exclusive(usage, &TokenKind::input())
+            + count(TokenKind::input_cache_read())
+            + count(TokenKind::input_cache_creation())
+    }
+
+    /// `rates` に挙げた区分を足し合わせた額 (丸める前)。
+    fn cost_at(&self, rates: &BTreeMap<TokenKind, f64>, usage: &TokenUsage) -> f64 {
+        rates.iter().fold(0.0, |total, (kind, rate)| {
+            total + self.billable(rates, usage, kind) as f64 * rate / 1_000_000.0
+        })
     }
 
     /// この区分に何トークン課金するか。
@@ -147,8 +232,13 @@ impl Pricing {
     ///
     /// 単価を書いていない内訳は引かない。引いてしまうと、その分がどの区分でも
     /// 課金されずに消える。
-    fn billable(&self, usage: &TokenUsage, kind: &TokenKind) -> u64 {
-        self.remainder(usage, kind, |child| self.rates.contains_key(child))
+    fn billable(
+        &self,
+        rates: &BTreeMap<TokenKind, f64>,
+        usage: &TokenUsage,
+        kind: &TokenKind,
+    ) -> u64 {
+        self.remainder(usage, kind, |child| rates.contains_key(child))
     }
 
     /// この区分のうち、宣言された内訳のどれにも入らない分。
@@ -258,7 +348,7 @@ mod tests {
             ..Pricing::default()
         };
 
-        assert_eq!(pricing.cost(&usage), 5.0);
+        assert_eq!(pricing.cost(&usage, &TokenUsage::default()), 5.0);
         assert_eq!(
             usage.get(&TokenKind::new("input.cached_detail")),
             Some(900_000),
@@ -285,7 +375,7 @@ mod tests {
             ..Pricing::default()
         };
 
-        assert_eq!(pricing.cost(&usage), 30.5);
+        assert_eq!(pricing.cost(&usage, &TokenUsage::default()), 30.5);
     }
 
     /// 内訳を別単価で課金する表。親は内訳の残りだけを負担する。
@@ -299,6 +389,7 @@ mod tests {
                 TokenKind::input_cache_creation_1h(),
                 TokenKind::input_cache_creation(),
             )]),
+            long_context: None,
         }
     }
 
@@ -314,7 +405,10 @@ mod tests {
         };
 
         // 1h 60 万 x $2 + 残り 40 万 x $1.25 = $1.2 + $0.5。
-        assert_eq!(split_cache_write().cost(&usage), 1.7);
+        assert_eq!(
+            split_cache_write().cost(&usage, &TokenUsage::default()),
+            1.7
+        );
     }
 
     /// 内訳の無い記録では、親が全量を負担する。
@@ -326,7 +420,10 @@ mod tests {
             tokens: BTreeMap::from([(TokenKind::input_cache_creation(), 1_000_000)]),
         };
 
-        assert_eq!(split_cache_write().cost(&usage), 1.25);
+        assert_eq!(
+            split_cache_write().cost(&usage, &TokenUsage::default()),
+            1.25
+        );
     }
 
     /// 内訳の合計が親を超えていても、負の課金にはしない。
@@ -340,7 +437,10 @@ mod tests {
         };
 
         // 親の取り分は 0 まで。1h の 100 万 x $2 だけが残る。
-        assert_eq!(split_cache_write().cost(&usage), 2.0);
+        assert_eq!(
+            split_cache_write().cost(&usage, &TokenUsage::default()),
+            2.0
+        );
     }
 
     /// 単価を書いていない内訳は親から引かない。
@@ -355,6 +455,191 @@ mod tests {
             ]),
         };
         // 5m は親と同じ単価なので単価表に持たない = 親が全量を負担する。
-        assert_eq!(split_cache_write().cost(&usage), 1.25);
+        assert_eq!(
+            split_cache_write().cost(&usage, &TokenUsage::default()),
+            1.25
+        );
+    }
+
+    // ---------- prompt の長さで切り替わる単価 ----------
+    //
+    // 単価が「1 本の prompt がしきい値を超えたか」で変わるモデルがある
+    // (Anthropic の Long context pricing)。ここで固定するのは仕組みの側:
+    //
+    // - prompt の長さ = cache でない入力 + cache read + cache write (1 本ごと)
+    // - しきい値ちょうどは安い側、1 つでも超えたら高い側
+    // - 高い側に当たった 1 本は、cache 分も output も全区分が高い単価
+    // - 何本分かの和は、どの 1 本が超えていたかを別に受け取って分けて課金する
+    //
+    // 単価の実際の数字は単価表 (`preset::pricing`) の試験が持つ。
+
+    /// 区分ごとの usage を組む。
+    fn usage_of(counts: &[(TokenKind, u64)]) -> TokenUsage {
+        TokenUsage {
+            tokens: counts.iter().cloned().collect(),
+        }
+    }
+
+    /// 1000 トークンを超えた 1 本は 10 倍の単価になる表。
+    ///
+    /// 数字は計算を追いやすくするためのもの。cache write の 1 時間の内訳が親と
+    /// 違う単価を持つ (内訳の宣言が高い側でも効くことを見るため)。
+    fn tiered() -> Pricing {
+        Pricing {
+            rates: BTreeMap::from([
+                (TokenKind::input(), 1.0),
+                (TokenKind::output(), 5.0),
+                (TokenKind::input_cache_creation(), 1.25),
+                (TokenKind::input_cache_creation_1h(), 2.0),
+                (TokenKind::input_cache_read(), 0.1),
+            ]),
+            refines: BTreeMap::from([(
+                TokenKind::input_cache_creation_1h(),
+                TokenKind::input_cache_creation(),
+            )]),
+            long_context: Some(LongContext {
+                prompt_over: 1000,
+                rates: BTreeMap::from([
+                    (TokenKind::input(), 10.0),
+                    (TokenKind::output(), 50.0),
+                    (TokenKind::input_cache_creation(), 12.5),
+                    (TokenKind::input_cache_creation_1h(), 20.0),
+                    (TokenKind::input_cache_read(), 1.0),
+                ]),
+            }),
+        }
+    }
+
+    /// prompt の長さは cache の読み書きを含む入力の全量。
+    ///
+    /// `input` が cache 分を含まない upstream (Anthropic) では 3 つの和。TTL 別の
+    /// 内訳 (1h) は cache write の内数なので、足すと二重に数える。
+    #[test]
+    fn the_prompt_counts_the_cache_reads_and_writes_once() {
+        let usage = usage_of(&[
+            (TokenKind::input(), 10),
+            (TokenKind::input_cache_read(), 700),
+            (TokenKind::input_cache_creation(), 300),
+            (TokenKind::input_cache_creation_1h(), 300),
+            (TokenKind::output(), 9_999),
+        ]);
+        assert_eq!(
+            tiered().prompt_tokens(&usage),
+            1010,
+            "output is not part of the prompt"
+        );
+    }
+
+    /// `input` を cache 込みの総数で返す upstream (OpenAI) では、総数がそのまま
+    /// prompt の長さ。
+    ///
+    /// 内訳の宣言 (cache read / cache write → input) で cache でない入力に揃えて
+    /// から足すので、cache 分を 2 度数えない。
+    #[test]
+    fn a_total_input_is_not_counted_twice() {
+        let openai = Pricing {
+            refines: BTreeMap::from([
+                (TokenKind::input_cache_read(), TokenKind::input()),
+                (TokenKind::input_cache_creation(), TokenKind::input()),
+            ]),
+            ..tiered()
+        };
+        let usage = usage_of(&[
+            (TokenKind::input(), 1000),
+            (TokenKind::input_cache_read(), 600),
+            (TokenKind::input_cache_creation(), 300),
+        ]);
+        assert_eq!(openai.prompt_tokens(&usage), 1000);
+    }
+
+    /// しきい値ちょうどの 1 本は安い側、1 つ超えたら高い側。
+    ///
+    /// 公式の文言が「over 100,000 tokens」なので、境界の値そのものは超えて
+    /// いない。cache read だけで超える 1 本も高い側 (cache hit でも prompt の
+    /// 長さには入る)。
+    #[test]
+    fn the_threshold_itself_is_not_over_it() {
+        let p = tiered();
+        assert!(!p.is_long_context(&usage_of(&[(TokenKind::input(), 1000)])));
+        assert!(p.is_long_context(&usage_of(&[(TokenKind::input(), 1001)])));
+        assert!(p.is_long_context(&usage_of(&[
+            (TokenKind::input(), 1),
+            (TokenKind::input_cache_read(), 1000),
+        ])));
+        assert!(!p.is_long_context(&TokenUsage::default()));
+    }
+
+    /// 長い prompt の単価を持たない表では、どれだけ長くても切り替わらない。
+    #[test]
+    fn a_flat_price_is_never_long_context() {
+        let flat = Pricing {
+            long_context: None,
+            ..tiered()
+        };
+        assert!(!flat.is_long_context(&usage_of(&[(TokenKind::input(), u64::MAX / 2)])));
+    }
+
+    /// 高い側に当たった 1 本は、全区分が高い単価になる。
+    ///
+    /// cache read が prompt の大半でも、output でも、例外なく高い側
+    /// (「a request over the threshold pays the higher prices even when part of
+    /// its prompt is a cache hit」)。1h の内訳の宣言も高い側で効く。
+    #[test]
+    fn a_long_request_pays_the_higher_price_on_every_kind() {
+        let p = tiered();
+        let usage = usage_of(&[
+            (TokenKind::input(), 1_000_000),
+            (TokenKind::output(), 1_000_000),
+            (TokenKind::input_cache_creation(), 1_000_000),
+            (TokenKind::input_cache_creation_1h(), 400_000),
+            (TokenKind::input_cache_read(), 1_000_000),
+        ]);
+        assert!(p.is_long_context(&usage));
+        // input $10 + output $50 + 5 分 write 60 万 x $12.5 + 1h 40 万 x $20 + read $1。
+        assert_eq!(p.cost(&usage, &usage), 10.0 + 50.0 + 7.5 + 8.0 + 1.0);
+        // 同じ usage を安い側で課金すると 1/10 (1 + 5 + 0.75 + 0.8 + 0.1)。
+        assert_eq!(p.cost(&usage, &TokenUsage::default()), 7.65);
+    }
+
+    /// 何本分かの和は、長い 1 本の分 (内数) だけを高い単価で課金する。
+    ///
+    /// 和の prompt はしきい値を大きく超えていても、それは安い 1 本の積み重ね。
+    /// 和で判定すると、日次の集計を読むたびに安い 1 本が高い単価に化ける。
+    #[test]
+    fn a_sum_is_split_by_which_requests_were_long() {
+        let p = tiered();
+        // 安い 1 本 (input 100 万) と、長い 1 本 (input 200 万) を足した和。
+        let long = usage_of(&[(TokenKind::input(), 2_000_000)]);
+        let total = usage_of(&[(TokenKind::input(), 3_000_000)]);
+        assert_eq!(p.cost(&total, &long), 1.0 + 20.0);
+        // 長い 1 本が無ければ、和がどれだけ大きくても安い側。
+        assert_eq!(p.cost(&total, &TokenUsage::default()), 3.0);
+    }
+
+    /// 単価表から長い prompt の単価が消えたら、分けて積んであった分も今の表で
+    /// 課金する。
+    ///
+    /// 額は閲覧のたびに今の表で計算する (改定は過去日にも遡って効く)。
+    #[test]
+    fn a_long_share_falls_back_to_the_flat_price() {
+        let flat = Pricing {
+            long_context: None,
+            ..tiered()
+        };
+        let long = usage_of(&[(TokenKind::input(), 2_000_000)]);
+        let total = usage_of(&[(TokenKind::input(), 3_000_000)]);
+        assert_eq!(flat.cost(&total, &long), 3.0);
+    }
+
+    /// 内数として分けた分を引いた残り。引ききった区分は落ち、負にはならない。
+    #[test]
+    fn without_subtracts_a_share_kind_by_kind() {
+        let total = usage_of(&[(TokenKind::input(), 10), (TokenKind::output(), 5)]);
+        let share = usage_of(&[(TokenKind::input(), 10), (TokenKind::output(), 7)]);
+        assert_eq!(total.without(&share), TokenUsage::default());
+        assert_eq!(
+            total.without(&usage_of(&[(TokenKind::input(), 4)])),
+            usage_of(&[(TokenKind::input(), 6), (TokenKind::output(), 5)])
+        );
     }
 }

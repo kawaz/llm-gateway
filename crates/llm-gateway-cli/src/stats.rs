@@ -360,6 +360,7 @@ mod tests {
         Counters {
             requests: reqs,
             tokens,
+            ..Counters::default()
         }
     }
 
@@ -380,7 +381,8 @@ mod tests {
             let mut creds = serde_json::Map::new();
             let mut day_total: Option<f64> = None;
             for (cred, model, c) in *rows {
-                let usd = llm_gateway::preset::pricing::for_model(model).map(|p| p.cost(&c.tokens));
+                let usd = llm_gateway::preset::pricing::for_model(model)
+                    .map(|p| p.cost(&c.tokens, &c.long_context));
                 if let Some(usd) = usd {
                     day_total = Some(day_total.unwrap_or(0.0) + usd);
                 }
@@ -421,7 +423,8 @@ mod tests {
         let mut creds = serde_json::Map::new();
         let mut day_total: Option<f64> = None;
         for (cred, model, origin, c) in rows {
-            let usd = llm_gateway::preset::pricing::for_model(model).map(|p| p.cost(&c.tokens));
+            let usd = llm_gateway::preset::pricing::for_model(model)
+                .map(|p| p.cost(&c.tokens, &c.long_context));
             if let Some(usd) = usd {
                 day_total = Some(day_total.unwrap_or(0.0) + usd);
             }
@@ -442,7 +445,7 @@ mod tests {
                 slice["input_basis"] = serde_json::json!("fresh");
                 row["input_basis"] = serde_json::json!("fresh");
                 let before = llm_gateway::preset::pricing::for_model(model)
-                    .map(|p| p.cost(&total.tokens))
+                    .map(|p| p.cost(&total.tokens, &total.long_context))
                     .unwrap();
                 row["usd"] = serde_json::json!(before);
             }
