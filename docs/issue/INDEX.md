@@ -2,7 +2,6 @@
 
 | date | category | status | issue | title | blocked_by |
 |---|---|---|---|---|---|
-| 2026-12-22 | bug | open | [haiku-5-5-has-no-price-row-and-is-priced-by-prompt-length](./2026-12-22-haiku-5-5-has-no-price-row-and-is-priced-by-prompt-length.md) | Haiku 5.5 の料金表の行が無く、単価が prompt の長さで変わる |  |
 | 2026-12-22 | design | open | [thinking-crossing-ignores-published-model-switch-table](./2026-12-22-thinking-crossing-ignores-published-model-switch-table.md) | thinking の model の跨ぎの判定が、公開された「どのモデルがどの block を読めるか」の表を使っていない |  |
 | 2026-11-22 | design | open | [align-declared-fork-to-parent-prefix](./2026-11-22-align-declared-fork-to-parent-prefix.md) | 親を名乗った fork の messages を、親の控えの bytes に揃えて prompt cache を当てる |  |
 | 2026-11-06 | design | open | [keychain-persistence-backend-for-credentials](./2026-11-06-keychain-persistence-backend-for-credentials.md) | credential の置き場に macOS keychain backend を足す |  |

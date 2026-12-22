@@ -1,10 +1,10 @@
 ---
 title: Haiku 5.5 の料金表の行が無く、単価が prompt の長さで変わる
 status: resolved
-close_reason: implemented
 category: bug
 created: 2026-12-22
 origin: 自リポ TODO (Opus 5.6 / Sonnet 5.6 の料金表の修正中に判明)
+close_reason: implemented
 ---
 
 # Haiku 5.5 の料金表の行が無く、単価が prompt の長さで変わる
