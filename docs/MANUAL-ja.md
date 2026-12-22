@@ -169,7 +169,7 @@ Anthropic Messages API へそのまま中継する。応答は本文を溜めず
 - リクエスト本文の上限: 64 MiB
 - `model` は namespace の routing に従って経路が選ばれ、必要なら実モデル名へ解決してから upstream に渡す
 
-namespace に `thinking_display` が設定されている場合、クライアントが `thinking` を明示したリクエストに限り `thinking.display` を上書きする (DR-0016)。`thinking` の無いリクエスト、`thinking.type = "disabled"`、`tool_choice` が `any` / `tool`、末尾が assistant メッセージ (prefill) のリクエストは一切書き換えない。
+namespace に `thinking_display` が設定されている場合、クライアントが `thinking` を明示したリクエストに限り `thinking.display` を上書きする (DR-0016)。`thinking` の無いリクエスト、`thinking.type` が `"disabled"` / `"between_tools"` (`type` 以外の欄を受け付けず、`display` を足すと 400)、`tool_choice` が `any` / `tool`、末尾が assistant メッセージ (prefill) のリクエストは一切書き換えない。
 
 ```bash
 curl -sS http://127.0.0.1:8402/ns-personal/v1/messages \
@@ -180,7 +180,7 @@ curl -sS http://127.0.0.1:8402/ns-personal/v1/messages \
 
 #### account / model を跨ぐ session の thinking (`account_bound_thinking` / `on_thinking_crossing`)
 
-履歴に載って戻ってきた thinking は、生成したのと同じモデルでしか読めず、モデルによっては生成した account でしか読めない (既定は `claude-sonnet-5-5`)。読めない thinking は API が黙って捨てる (200 のまま)。gateway は thinking の連なりごとに、履歴に thinking を持つ 1 本がどの account とモデルで通ったか (出所) を覚え、送る 1 本の送り先が出所と食い違えば「跨いだ」とみなす。食い違いは、出所に別のモデルがあるか、account に束縛されるモデルで出所に別の account があること。跨いだ 1 本の扱いは namespace ごとに `on_thinking_crossing` で選ぶ (DR-0035)。
+履歴に載って戻ってきた thinking は、生成したのと同じモデルでしか読めず、モデルによっては生成した account でしか読めない (既定は公式の Preserved thinking が挙げる Fable 5.2 / Mythos 5.2 / Opus 5.6 / Sonnet 5.6 / Sonnet 5.5 / Haiku 5.5 で、それぞれ呼び名 (`claude-haiku-5-5`) と日付付きの形 (`claude-haiku-5-5-*`) を並べる)。読めない thinking は API が黙って捨てる (200 のまま)。gateway は thinking の連なりごとに、履歴に thinking を持つ 1 本がどの account とモデルで通ったか (出所) を覚え、送る 1 本の送り先が出所と食い違えば「跨いだ」とみなす。食い違いは、出所に別のモデルがあるか、account に束縛されるモデルで出所に別の account があること。跨いだ 1 本の扱いは namespace ごとに `on_thinking_crossing` で選ぶ (DR-0035)。
 
 - 連なりは会話 (session) と、subagent ならその agent (`x-claude-code-agent-id`) で分かれる。subagent は main と同じ会話を名乗るが履歴は別に持つので、別のモデルで走る subagent が main を跨ぎ扱いにすることは無い。agent を名乗らない 1 本は main の連なりに入る
 - 対象は履歴 (assistant の content) に `thinking` / `redacted_thinking` がある 1 本だけ。リクエストの `thinking` の設定は見ないので、thinking を無効にしたモデルへ切り替えても履歴の thinking は跨ぎとして扱う。同じ会話で走る脇の呼び出し (権限判定や要約) は履歴を持たないので出所に数えない
@@ -189,7 +189,7 @@ curl -sS http://127.0.0.1:8402/ns-personal/v1/messages \
 
 ```toml
 # 設定ファイルの最上位 (どの [表] よりも前) に書く
-account_bound_thinking = ["claude-sonnet-5-5"]  # 既定。書けば置き換え、[] で無効。routing の models と同じパターン。最上位にだけ書ける
+account_bound_thinking = ["claude-sonnet-5-5", "claude-sonnet-5-5-*"]  # 書けば既定を置き換え、[] で無効。routing の models と同じパターン。最上位にだけ書ける
 on_thinking_crossing = "drop_thinking"          # 各 namespace の既定
 
 [ns.personal]

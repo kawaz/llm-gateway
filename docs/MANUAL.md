@@ -169,7 +169,7 @@ Relays to the Anthropic Messages API unchanged. The response is streamed without
 - Request body limit: 64 MiB
 - `model` selects a route according to the namespace routing, and is resolved to a real model name where needed before being handed to the upstream
 
-When the namespace configures `thinking_display`, `thinking.display` is overridden — but only for requests where the client stated `thinking` (DR-0016). Requests without `thinking`, with `thinking.type = "disabled"`, with `tool_choice` of `any` / `tool`, or ending in an assistant message (prefill) are left completely untouched.
+When the namespace configures `thinking_display`, `thinking.display` is overridden — but only for requests where the client stated `thinking` (DR-0016). Requests without `thinking`, with `thinking.type` of `"disabled"` / `"between_tools"` (the latter accepts no field besides `type`, and adding `display` makes it a 400), with `tool_choice` of `any` / `tool`, or ending in an assistant message (prefill) are left completely untouched.
 
 ```bash
 curl -sS http://127.0.0.1:8402/ns-personal/v1/messages \
@@ -180,7 +180,7 @@ curl -sS http://127.0.0.1:8402/ns-personal/v1/messages \
 
 #### Thinking in a session that crosses accounts or models (`account_bound_thinking` / `on_thinking_crossing`)
 
-Thinking that comes back in the history can only be read by the model that generated it, and for some models only on the account that generated it (by default `claude-sonnet-5-5`). Thinking that cannot be read is silently dropped by the API (still a 200). For each line of thinking, the gateway remembers which account and model each request with thinking in its history passed through (its sources), and treats a request as crossing when its destination disagrees with those sources: the sources include another model, or, for a model whose thinking is bound to the account, another account. What happens to a crossing request is chosen per namespace with `on_thinking_crossing` (DR-0035).
+Thinking that comes back in the history can only be read by the model that generated it, and for some models only on the account that generated it (by default the models the official Preserved thinking page lists: Fable 5.2 / Mythos 5.2 / Opus 5.6 / Sonnet 5.6 / Sonnet 5.5 / Haiku 5.5, each written as its plain name (`claude-haiku-5-5`) and its dated form (`claude-haiku-5-5-*`)). Thinking that cannot be read is silently dropped by the API (still a 200). For each line of thinking, the gateway remembers which account and model each request with thinking in its history passed through (its sources), and treats a request as crossing when its destination disagrees with those sources: the sources include another model, or, for a model whose thinking is bound to the account, another account. What happens to a crossing request is chosen per namespace with `on_thinking_crossing` (DR-0035).
 
 - A line of thinking is the conversation (session) plus, for a subagent, its agent (`x-claude-code-agent-id`). A subagent names the same conversation as the main agent but keeps its own history, so a subagent running on another model never makes the main agent cross. A request that names no agent belongs to the main line
 - Only requests whose history (assistant content) has `thinking` / `redacted_thinking` count. The request's `thinking` setting is not looked at, so switching to a model with thinking disabled still treats the history's thinking as crossing. Side calls in the same conversation (permission checks or summaries) carry no history and are not counted as sources
@@ -189,7 +189,7 @@ Thinking that comes back in the history can only be read by the model that gener
 
 ```toml
 # Write these at the top level of the file (before any [table])
-account_bound_thinking = ["claude-sonnet-5-5"]  # default; writing it replaces the default, [] disables. Same patterns as routing models. Top level only
+account_bound_thinking = ["claude-sonnet-5-5", "claude-sonnet-5-5-*"]  # writing it replaces the default, [] disables. Same patterns as routing models. Top level only
 on_thinking_crossing = "drop_thinking"          # default for every namespace
 
 [ns.personal]

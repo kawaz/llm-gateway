@@ -187,10 +187,16 @@ static TABLE: &[Row] = &[
         ],
         ANTHROPIC_REFINEMENTS,
     ),
-    // Opus 5.5 は cache read だけ 0.05 倍 ($0.20/MTok)。5 系の glob より前に置いて
-    // 先に当てる (2026-09-23 確認 / pricing doc)。
+    // Opus 5.6 / 5.5 は 5 より安く、cache read は input の 0.05 倍 ($0.20/MTok。5 は
+    // 0.1 倍)。5 系の glob より前に自分の行を持つ。glob に飲まれると 5 の単価で
+    // 見積もり、gap detection も新モデルを名指しできない (2026-12-22 確認 / pricing doc)。
     row(
-        &["claude-opus-5-5", "claude-opus-5-5-*"],
+        &[
+            "claude-opus-5-6",
+            "claude-opus-5-6-*",
+            "claude-opus-5-5",
+            "claude-opus-5-5-*",
+        ],
         &[
             (INPUT, 4.0),
             (OUTPUT, 20.0),
@@ -244,16 +250,23 @@ static TABLE: &[Row] = &[
         ],
         ANTHROPIC_REFINEMENTS,
     ),
-    // Sonnet 5.5 は 5 と同額だが、5 系の glob より前に自分の行を持つ。glob に
-    // 飲まれると gap detection が新モデルを名指しできない (2026-09-29 確認 / pricing doc)。
+    // Sonnet 5.6 / 5.5 は input・output・cache write が 5 と同額で、cache read だけ
+    // input の 0.05 倍 ($0.10/MTok。5 は 0.1 倍の $0.20)。5 系の glob より前に自分の
+    // 行を持つ。glob に飲まれると cache read を 2 倍で見積もり、gap detection も
+    // 新モデルを名指しできない (2026-12-22 確認 / pricing doc)。
     row(
-        &["claude-sonnet-5-5", "claude-sonnet-5-5-*"],
+        &[
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-6-*",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5-*",
+        ],
         &[
             (INPUT, 2.0),
             (OUTPUT, 10.0),
             (CACHE_WRITE, 2.5),
             (CACHE_WRITE_1H, 4.0),
-            (CACHE_READ, 0.2),
+            (CACHE_READ, 0.1),
         ],
         ANTHROPIC_REFINEMENTS,
     ),
@@ -539,15 +552,37 @@ mod tests {
         assert_eq!(rate("gpt-6-luna", &TokenKind::input()), Some(0.1));
     }
 
-    /// Opus 5.5 は 5 系の glob に飲まれず、自分の安い単価を持つ。
+    /// Opus 5.6 / 5.5 は 5 系の glob に飲まれず、自分の安い単価を持つ。
+    ///
+    /// 公式の pricing 表 (2026-12-22 確認) では Opus 5.6 と 5.5 は同額で、input $4・
+    /// 5 分 cache write $5・1 時間 cache write $8・cache read $0.20・output $20。
+    /// cache read は input の 0.05 倍で、5 の 0.1 倍 ($0.50) とは違う。`claude-opus-5-*`
+    /// に飲まれると全区分を 5 の単価で見積もるので、5.6 は gap として挙がってはならない。
     #[test]
-    fn opus_5_5_is_cheaper_than_opus_5() {
-        assert_eq!(rate("claude-opus-5-5", &TokenKind::input()), Some(4.0));
-        assert_eq!(rate("claude-opus-5-5", &TokenKind::output()), Some(20.0));
-        // cache read は input の 0.05 倍。5 系の 0.1 倍とは違う。
+    fn opus_5_6_and_5_5_are_cheaper_than_opus_5() {
+        for model in ["claude-opus-5-6", "claude-opus-5-5"] {
+            assert_eq!(rate(model, &TokenKind::input()), Some(4.0), "{model}");
+            assert_eq!(rate(model, &TokenKind::output()), Some(20.0), "{model}");
+            assert_eq!(
+                rate(model, &TokenKind::input_cache_creation()),
+                Some(5.0),
+                "{model}"
+            );
+            assert_eq!(
+                rate(model, &TokenKind::input_cache_creation_1h()),
+                Some(8.0),
+                "{model}"
+            );
+            assert_eq!(
+                rate(model, &TokenKind::input_cache_read()),
+                Some(0.2),
+                "{model}"
+            );
+        }
+        // 日付付きの形も同じ行に当たる (呼び名と日付付きの両方を書く表の約束)。
         assert_eq!(
-            rate("claude-opus-5-5", &TokenKind::input_cache_read()),
-            Some(0.2)
+            for_model("claude-opus-5-6-20261221"),
+            for_model("claude-opus-5-6")
         );
         // 5 は従来どおり。
         assert_eq!(rate("claude-opus-5", &TokenKind::input()), Some(5.0));
@@ -555,6 +590,7 @@ mod tests {
             rate("claude-opus-5", &TokenKind::input_cache_read()),
             Some(0.5)
         );
+        assert_eq!(gaps(["claude-opus-5-6", "claude-opus-5-5"]), vec![]);
     }
 
     /// Fable 5.2 / Mythos 5.2 は 5 系の glob に飲まれず、5.1 より安い自分の行に当たる。
@@ -574,17 +610,45 @@ mod tests {
         assert_eq!(gaps(["claude-fable-5-2", "claude-mythos-5-2"]), vec![]);
     }
 
-    /// Sonnet 5.5 は 5 と同額で、5 系の glob ではなく自分の行に当たる。
+    /// Sonnet 5.6 / 5.5 は 5 系の glob ではなく自分の行に当たり、cache read だけ 5 より安い。
+    ///
+    /// 公式の pricing 表 (2026-12-22 確認) では Sonnet 5.6 と 5.5 は同額で、input $2・
+    /// 5 分 cache write $2.50・1 時間 cache write $4・output $10 は Sonnet 5 と同じ。
+    /// 違うのは cache read で、脚注「Cache hits and refreshes on ... Claude Sonnet 5.6,
+    /// and Claude Sonnet 5.5 are priced at 0.05x the base input price」のとおり $0.10。
+    /// Sonnet 5 は 0.1 倍の $0.20 のまま。`claude-sonnet-5-*` に飲まれると cache read を
+    /// 2 倍で見積もるので、5.6 は gap として挙がってはならない。
     #[test]
-    fn sonnet_5_5_has_its_own_row_at_sonnet_5_rates() {
-        assert_eq!(rate("claude-sonnet-5-5", &TokenKind::input()), Some(2.0));
-        assert_eq!(rate("claude-sonnet-5-5", &TokenKind::output()), Some(10.0));
+    fn sonnet_5_6_and_5_5_have_their_own_row_with_cheaper_cache_read() {
+        for model in ["claude-sonnet-5-6", "claude-sonnet-5-5"] {
+            assert_eq!(rate(model, &TokenKind::input()), Some(2.0), "{model}");
+            assert_eq!(rate(model, &TokenKind::output()), Some(10.0), "{model}");
+            assert_eq!(
+                rate(model, &TokenKind::input_cache_creation()),
+                Some(2.5),
+                "{model}"
+            );
+            assert_eq!(
+                rate(model, &TokenKind::input_cache_creation_1h()),
+                Some(4.0),
+                "{model}"
+            );
+            assert_eq!(
+                rate(model, &TokenKind::input_cache_read()),
+                Some(0.1),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            for_model("claude-sonnet-5-6-20261221"),
+            for_model("claude-sonnet-5-6")
+        );
         assert_eq!(rate("claude-sonnet-5", &TokenKind::input()), Some(2.0));
         assert_eq!(
             rate("claude-sonnet-5", &TokenKind::input_cache_read()),
             Some(0.2)
         );
-        assert_eq!(gaps(["claude-sonnet-5-5"]), vec![]);
+        assert_eq!(gaps(["claude-sonnet-5-6", "claude-sonnet-5-5"]), vec![]);
     }
 
     /// 日付付きの形も同じ行に当たる。
@@ -667,6 +731,9 @@ mod tests {
                 "claude-fable-5",
                 "claude-fable-5-1",
                 "claude-opus-5-5",
+                "claude-opus-5-6",
+                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 "gpt-5.6-luna",
                 "gpt-6-sol",
                 "gpt-6-luna",

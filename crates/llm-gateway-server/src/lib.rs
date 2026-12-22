@@ -758,11 +758,16 @@ fn apply_thinking_display(body: &mut Value, display: Option<llm_gateway::config:
     let Some(body) = body.as_object_mut() else {
         return;
     };
+    // `disabled` には display が意味を持たず、`between_tools` (Sonnet 5.5 等) は
+    // `type` 以外の欄を受け付けない (公式: `display`・`budget_tokens`・
+    // `block_binding` を並べると 400)。どちらもクライアントの指定のまま送る。
     if matches!(
         request_type(body.get("tool_choice")).as_deref(),
         Some("any" | "tool")
-    ) || request_type(body.get("thinking")).as_deref() == Some("disabled")
-    {
+    ) || matches!(
+        request_type(body.get("thinking")).as_deref(),
+        Some("disabled" | "between_tools")
+    ) {
         return;
     }
     // assistant prefill (末尾が assistant メッセージ) は thinking と全面非互換
@@ -2668,6 +2673,31 @@ routes = ["a"]
         );
 
         assert_eq!(body, original);
+    }
+
+    /// `between_tools` は `type` 以外の欄を受け付けない thinking の指定で、公式の
+    /// docs は `display`・`budget_tokens`・`block_binding` を並べると 400 になると
+    /// している。namespace が表示方針を持っていても (稼働中の namespace は
+    /// `summarized` を書いている)、`display` を足すとその 1 本が 400 で落ちるので、
+    /// どの表示方針でも request を一切変えない。`disabled` と同じく、クライアントが
+    /// 選んだ thinking の形をそのまま送る側に倒す。
+    #[test]
+    fn between_tools_thinking_leaves_request_unchanged() {
+        for display in [
+            llm_gateway::config::ThinkingDisplay::Summarized,
+            llm_gateway::config::ThinkingDisplay::Omitted,
+        ] {
+            let original = json!({
+                "model": "claude-sonnet-5-5",
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "between_tools"},
+            });
+            let mut body = original.clone();
+
+            apply_thinking_display(&mut body, Some(display));
+
+            assert_eq!(body, original, "{display:?}");
+        }
     }
 
     /// namespace が表示方針を持たなければ、透過 proxy の既定として request の

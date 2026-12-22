@@ -62,6 +62,14 @@ DR-0043 決定 2 と INDEX が `GET /llm-gateway/hooks/jwks` (DR-0041、Proposed
 - [ ] a: `active` のときは hint からサブスクリプションの話を外す (統括推し。原因が契約の外にあると分かっているので)
 - [ ] b: 今のまま
 
+### TC-Q1 thinking の model の跨ぎの判定に、公開された「読める組」の表を使うか
+
+DR-0035 は「読める組の表が公開されていない」ことを理由に、モデル名が違えば跨ぎとしている。今は公式に表があり、Opus 5.6 は Opus 5.5 の block を読める。alias `opus` が 5.6 に替わったので、`thinking_as_text` の namespace では 5.5 から続く会話の thinking が、読めるのに text にされている。詳細は [issue](issue/2026-12-22-thinking-crossing-ignores-published-model-switch-table.md)。
+
+- [ ] a: 表をコードの既定として持ち、読める組は跨ぎとしない。表に無いモデル名は今のまま「違えば跨ぎ」(統括推し。署名付きの推論と prompt cache を保てる。表は資料の改定に追従する保守が要り、読めると見なした組が実際には落ちた時は何も見えない)
+- [ ] b: a に加えて、表を設定で差し替えられるようにする (`account_bound_thinking` と同じ形。新モデルにリリースを待たず追従できるが、設定の面が増える)
+- [ ] c: 今のまま (モデル名が違えば跨ぎ)
+
 ## 確認待ち
 
 （現在なし）

@@ -18,6 +18,7 @@ subscription OAuth 経由でも server が `display` を尊重することは実
   - **assistant prefill** (messages 末尾が assistant): thinking と全面非互換 (公式 docs「You can't pre-fill the assistant response while thinking is on」)。Claude Code の権限判定 classifier が prefill を使っており、初版の無条件注入で classifier が全滅した (実測 2026-08-14 00:15-00:41Z、設定 revert で即回復)
   - **forced tool_choice** (`type: "any"` / `"tool"`): manual thinking (`enabled`) と非互換。adaptive は公式には対応だが、判定を分岐する価値がない (forced tool 応答に見せる思考は無い) ため一律スキップ
   - `thinking.type: "disabled"` の明示指定: クライアントの意図を尊重
+  - `thinking.type: "between_tools"` (Sonnet 5.5 等): `type` 以外の欄を受け付けない (公式: `display`・`budget_tokens`・`block_binding` を並べると 400)。`display` を足すとその 1 本が落ちる
 - 適用は provider を問わず ingress の正規形 (Anthropic Messages 形) に対して行う。OpenAI preset は変換時に thinking を Responses の reasoning へ写す既存経路のままで、display は Anthropic 固有フィールドとして変換で落ちる
 
 ## 採らなかった案

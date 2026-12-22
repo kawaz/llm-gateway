@@ -44,12 +44,13 @@ gateway は DR-0009 の fail over (401/403/429/529/5xx)、pace_cap (DR-0019)、�
 account 束縛のあるモデルは設定で持つ。「どのモデルの thinking が account に束縛されるか」は upstream の性質で、namespace ごとに変わるものではないので、最上位に 1 つ置く。
 
 ```toml
-# 書かなければ ["claude-sonnet-5-5"]。書けば置き換わる (DR-0013 の配列の規則)。
-account_bound_thinking = ["claude-sonnet-5-5", "claude-fable-5-*"]
+# 書けば既定を置き換える (DR-0013 の配列の規則)。
+account_bound_thinking = ["claude-sonnet-5-5", "claude-sonnet-5-5-*", "claude-fable-5-*"]
 ```
 
 - 要素は routing / cache の `models` と同じパターン。照合するのは解決後のモデル名 (alias を解いた後)
-- 空配列 `[]` で無効にできる。他モデルに account 束縛が広がったら 1 行足す
+- 既定は公式の Preserved thinking の「Accounts and cloud platforms」が挙げるモデル (Fable 5.2 / Mythos 5.2 / Opus 5.6 / Sonnet 5.6 / Sonnet 5.5 / Haiku 5.5、2026-12-22 確認)。1 モデルにつき呼び名 (`claude-haiku-5-5`) と `<呼び名>-*` (日付付きの形 `claude-haiku-5-5-20261001` の類) の 2 つを書く。料金表の行と同じ書き方で、`claude-haiku-5-5*` としないのは `claude-haiku-5-50` のような隣の名前まで拾うから
+- 空配列 `[]` で無効にできる。公式の一覧が変わったら既定を合わせる
 - この設定が決めるのは account 束縛の対象だけ。model 束縛は設定を問わず全モデルに当てる
 
 同一性の定義:

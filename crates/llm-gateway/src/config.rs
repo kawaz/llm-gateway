@@ -443,8 +443,31 @@ impl From<Namespace> for NamespaceRepr {
     }
 }
 
+/// 公式の Preserved thinking の「Accounts and cloud platforms」に挙がっている、
+/// thinking block が生成した account (と linked な account) でしか効かないモデル
+/// (2026-12-22 確認)。他の account では API が黙って block を捨てる。
+///
+/// 1 モデルにつき呼び名と `<呼び名>-*` の 2 つを書く。`-*` は日付付きの形
+/// (`claude-haiku-5-5-20261001` の類) を拾うためで、料金表 (`preset::pricing`) と
+/// 同じ書き方。`claude-haiku-5-5*` と書かないのは、`claude-haiku-5-50` のような
+/// 隣の名前まで拾うから。
 fn default_account_bound_thinking() -> Vec<String> {
-    vec!["claude-sonnet-5-5".to_owned()]
+    [
+        "claude-fable-5-2",
+        "claude-fable-5-2-*",
+        "claude-mythos-5-2",
+        "claude-mythos-5-2-*",
+        "claude-opus-5-6",
+        "claude-opus-5-6-*",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-6-*",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-5-*",
+        "claude-haiku-5-5",
+        "claude-haiku-5-5-*",
+    ]
+    .map(str::to_owned)
+    .to_vec()
 }
 
 /// thinking が跨ぐときの振る舞い (DR-0035 §4)。
@@ -2535,12 +2558,45 @@ routes = ["cpa"]
 o = "claude-opus-*"
 "#;
 
+    /// 書かない設定の既定は、公式の Preserved thinking の「Accounts and cloud
+    /// platforms」の一覧 (Fable 5.2 / Mythos 5.2 / Opus 5.6 / Sonnet 5.6 /
+    /// Sonnet 5.5 / Haiku 5.5、2026-12-22 確認) に当たり、それ以外には当たらない。
+    ///
+    /// 一覧のモデルは別の account へ移ると API が thinking block を黙って捨てるので、
+    /// 外れると開始 account への寄せも跨ぎの判定も効かず、推論が音もなく途切れる。
+    /// 逆に一覧に無いモデル (同じ系統の旧版を含む) を束縛扱いにすると、別 account へ
+    /// 移れる 1 本まで 429 や text 化の対象になるので、隣の版は当たってはならない。
     #[test]
-    fn account_bound_thinking_defaults_to_sonnet_5_5_only() {
+    fn account_bound_thinking_defaults_to_the_published_list() {
         let c = parse("").unwrap();
-        assert!(c.thinking_is_account_bound("claude-sonnet-5-5"));
-        assert!(!c.thinking_is_account_bound("claude-fable-5-1"));
-        assert!(!c.thinking_is_account_bound("claude-opus-5-5"));
+        for bound in [
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ] {
+            assert!(c.thinking_is_account_bound(bound), "{bound}");
+            // 日付付きの形も同じモデル。料金表と同じく `<呼び名>-*` で拾う。
+            let dated = format!("{bound}-20261001");
+            assert!(c.thinking_is_account_bound(&dated), "{dated}");
+        }
+        for not_bound in [
+            // 同じ系統の旧版は一覧に無い。
+            "claude-fable-5-1",
+            "claude-mythos-5-1",
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            // 呼び名の後ろに桁が続く隣の名前は別のモデル。`claude-haiku-5-5*` と
+            // 書いていたら拾ってしまう。
+            "claude-haiku-5-50",
+            "claude-opus-5-60",
+        ] {
+            assert!(!c.thinking_is_account_bound(not_bound), "{not_bound}");
+        }
         assert_eq!(c.on_thinking_crossing, OnThinkingCrossing::DropThinking);
     }
 
