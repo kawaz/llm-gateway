@@ -276,6 +276,18 @@ static TABLE: &[Row] = &[
         ],
         ANTHROPIC_REFINEMENTS,
     ),
+    // Opus 4.5 は 4.6 と同額 (2026-12-22 確認 / pricing doc)。
+    row(
+        &["claude-opus-4-5", "claude-opus-4-5-*"],
+        &[
+            (INPUT, 5.0),
+            (OUTPUT, 25.0),
+            (CACHE_WRITE, 6.25),
+            (CACHE_WRITE_1H, 10.0),
+            (CACHE_READ, 0.5),
+        ],
+        ANTHROPIC_REFINEMENTS,
+    ),
     // Sonnet 5.6 / 5.5 は input・output・cache write が 5 と同額で、cache read だけ
     // input の 0.05 倍 ($0.10/MTok。5 は 0.1 倍の $0.20)。5 系の glob より前に自分の
     // 行を持つ。glob に飲まれると cache read を 2 倍で見積もり、gap detection も
@@ -383,6 +395,17 @@ static TABLE: &[Row] = &[
             (OUTPUT, 10.0),
             (CACHE_WRITE, 2.5),
             (CACHE_READ, 0.1),
+        ],
+        OPENAI_REFINEMENTS,
+    ),
+    // gpt-6.1-terra は 2026-12-22 確認 (同じ Standard 表の Short 列)。
+    row(
+        &["gpt-6.1-terra", "gpt-6.1-terra-*"],
+        &[
+            (INPUT, 1.0),
+            (OUTPUT, 5.0),
+            (CACHE_WRITE, 1.25),
+            (CACHE_READ, 0.05),
         ],
         OPENAI_REFINEMENTS,
     ),
@@ -648,6 +671,61 @@ mod tests {
             Some(0.5)
         );
         assert_eq!(gaps(["claude-opus-5-6", "claude-opus-5-5"]), vec![]);
+    }
+
+    /// Opus 4.5 は自分の行を持ち、呼び名でも日付付きの形でも値付けされる。
+    ///
+    /// 公式の pricing 表 (2026-12-22 確認) では Opus 4.5 は input $5・5 分 cache write
+    /// $6.25・1 時間 cache write $10・cache read $0.50・output $25 (4.6 と同額)。
+    /// Anthropic の models 一覧は日付付きの `claude-opus-4-5-20251101` を返すので、
+    /// その形で gap に挙がらないことも固定する。
+    #[test]
+    fn opus_4_5_is_priced_under_its_plain_and_dated_names() {
+        for model in ["claude-opus-4-5", "claude-opus-4-5-20251101"] {
+            assert_eq!(rate(model, &TokenKind::input()), Some(5.0), "{model}");
+            assert_eq!(rate(model, &TokenKind::output()), Some(25.0), "{model}");
+            assert_eq!(
+                rate(model, &TokenKind::input_cache_creation()),
+                Some(6.25),
+                "{model}"
+            );
+            assert_eq!(
+                rate(model, &TokenKind::input_cache_creation_1h()),
+                Some(10.0),
+                "{model}"
+            );
+            assert_eq!(
+                rate(model, &TokenKind::input_cache_read()),
+                Some(0.5),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            gaps(["claude-opus-4-5", "claude-opus-4-5-20251101"]),
+            vec![]
+        );
+    }
+
+    /// gpt-6.1-terra は自分の行を持つ。
+    ///
+    /// 公式の Standard 表 (developers.openai.com/api/docs/pricing、2026-12-22 確認)
+    /// の短コンテキスト (272K 以下) の値で、input $1・cached input $0.05・
+    /// cache write (30 分) $1.25・output $5。他の gpt-6 系の行と同じく、cache read と
+    /// cache write は `input_tokens` の内数として親を宣言する (足すと二重課金になる)。
+    /// gpt-6.1-sol の行や gpt-6 系の glob に飲まれず、gap に挙がらない。
+    #[test]
+    fn gpt_6_1_terra_has_its_own_row() {
+        let model = "gpt-6.1-terra";
+        assert_eq!(rate(model, &TokenKind::input()), Some(1.0));
+        assert_eq!(rate(model, &TokenKind::output()), Some(5.0));
+        assert_eq!(rate(model, &TokenKind::input_cache_creation()), Some(1.25));
+        assert_eq!(rate(model, &TokenKind::input_cache_read()), Some(0.05));
+        assert_eq!(
+            for_model(model).unwrap().refines,
+            for_model("gpt-6.1-sol").unwrap().refines,
+            "cached and written tokens are part of input, as on every OpenAI row"
+        );
+        assert_eq!(gaps([model]), vec![]);
     }
 
     /// Fable 5.2 / Mythos 5.2 は 5 系の glob に飲まれず、5.1 より安い自分の行に当たる。

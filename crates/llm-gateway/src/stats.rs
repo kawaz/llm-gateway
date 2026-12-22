@@ -499,6 +499,9 @@ fn price(days: ByDate, pricing: &dyn PricingSource) -> (BTreeMap<String, Day>, O
                         },
                     );
                 }
+                // 素性の額は丸めてあるが、和には 2 進数の誤差が残るので同じ桁で
+                // 丸め直す。日の合計は丸めた行の額を足す。
+                let usd = usd.map(round_usd);
                 if let Some(usd) = usd {
                     day.total_usd = Some(day.total_usd.unwrap_or(0.0) + usd);
                 }
@@ -1132,6 +1135,40 @@ mod tests {
             Some(4.0),
             "splitting by origin does not change the day's total"
         );
+    }
+
+    /// モデルの行の額は、素性の額と同じ桁 (100 万分の 1 ドル) で丸めて出す。
+    ///
+    /// 素性の額はそれぞれ丸めてあるが、その和を f64 で足すと 2 進数の誤差が
+    /// 残る。m-cheap (input $1 / 100 万トークン) で 100,000 と 200,000 を
+    /// 別の素性に積むと素性の額は $0.1 と $0.2 で、丸めずに足すと JSON に
+    /// 0.30000000000000004 が出る。閲覧する人にとって行の額は内訳の和と同じ
+    /// 数に見えなければならないので、日の合計と同じく丸めてから出す。
+    #[test]
+    fn a_model_row_amount_is_rounded_like_its_origins() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = stats(dir.path());
+
+        s.record(NOW, Some("a"), "m-cheap", MAIN, &tokens(100_000, 0), None);
+        s.record(
+            NOW,
+            Some("a"),
+            "m-cheap",
+            "keepalive",
+            &tokens(200_000, 0),
+            None,
+        );
+
+        let report = s.report(7, NOW_MS, &Rates);
+        let day = &report.days[&local_date(NOW)];
+        let entry = &day.credentials["a"]["m-cheap"];
+        assert_eq!(entry.origins[MAIN].usd, Some(0.1));
+        assert_eq!(entry.origins["keepalive"].usd, Some(0.2));
+        assert_eq!(entry.usd, Some(0.3), "not 0.1 + 0.2 in binary");
+
+        let json = serde_json::to_value(&report).unwrap();
+        let row = &json["days"][local_date(NOW)]["credentials"]["a"]["m-cheap"];
+        assert_eq!(row["usd"].to_string(), "0.3", "{row}");
     }
 
     /// 単価表に無いモデルは、素性ごとの内訳にも額が付かない。
