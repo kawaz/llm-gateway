@@ -58,7 +58,7 @@
 //!
 //! Anthropic の cache write (5 分) は input の 1.25 倍、cache read は 0.1 倍だが、
 //! 倍率としてではなく計算済みの実値を書く。倍率をコードに埋めると、倍率の違う
-//! upstream (Anthropic の 1 時間 TTL は 2 倍、OpenAI に TTL 別の値付けは無い) を
+//! upstream (Anthropic の 1 時間 TTL は 2 倍、OpenAI の 12 時間 TTL は 2.5 倍) を
 //! 足したときに表とコードの両方を直すことになる。
 
 use crate::metering::{LongContext, Pricing, TokenKind};
@@ -90,6 +90,15 @@ static ANTHROPIC_REFINEMENTS: &[(&str, &str)] = &[(CACHE_WRITE_1H, CACHE_WRITE)]
 /// 費用計算例が `inputTokens - cachedTokens - cacheWriteTokens` で普通の入力を
 /// 出している)。3 つを並べて足すと、キャッシュ分を 2 度課金することになる。
 static OPENAI_REFINEMENTS: &[(&str, &str)] = &[(CACHE_READ, INPUT), (CACHE_WRITE, INPUT)];
+
+/// OpenAI の Short / Long の境目。1 本の入力がこの数を超えると Long の単価。
+///
+/// 料金表の規則 (2026-12-22 確認): "use Short for requests with up to 272,000
+/// input tokens, including cached input. Above 272,000 input tokens, Long rates
+/// apply to all input and output tokens in that request"。数える入力は
+/// `input_tokens` の総数で、cache write もその内数 ("Input tokens are either
+/// Input, Cached Input, or Cache Write")。
+const OPENAI_LONG_PROMPT: u64 = 272_000;
 
 /// 単価表の 1 行。`patterns` のどれかに当たれば `rates` を使う。
 struct Row {
@@ -369,14 +378,44 @@ static TABLE: &[Row] = &[
         ANTHROPIC_REFINEMENTS,
     ),
     // --- OpenAI gpt-6 / gpt-5.6 系
-    //     (2026-09-08 確認 / developers.openai.com/api/docs/pricing の Standard 表)
-    //     Standard tier・短コンテキストの値。長コンテキスト (272K 超入力) は
-    //     別料金だが、応答からは判別できないので採らない。reasoning は output に
-    //     含めて請求されるので、別区分では課金しない。
-    //     cache write は gpt-5.6 世代から課金され、input の 1.25 倍
-    //     (prompt caching guide: "For GPT-5.6 and later, cache writes cost 1.25x
-    //     the standard, uncached input-token rate")。cache read は 0.1 倍。
-    //     3 つとも `input_tokens` の内数なので [`OPENAI_REFINEMENTS`] が親を宣言する。
+    //     (2026-12-22 確認 / developers.openai.com/api/docs/pricing の Standard 表)
+    //     reasoning は output に含めて請求されるので、別区分では課金しない。
+    //     cache write は input の 1.25 倍 (30 分の寿命の値)。cache read は 0.1 倍で、
+    //     gpt-6.3-astra / gpt-6.2-astra / gpt-6.2-sol / gpt-6.1-sol / gpt-6.1-terra
+    //     だけ 0.05 倍。cache read と cache write は `input_tokens` の内数なので
+    //     [`OPENAI_REFINEMENTS`] が親を宣言する。
+    //     各列が Short / Long の 2 段で、1 本の入力 (cached input と cache write を
+    //     含む `input_tokens`) が [`OPENAI_LONG_PROMPT`] を超えると、その 1 本の
+    //     全区分 (output も) が Long の単価になる。`rates` が Short、`over` が Long。
+    //     12 時間の cache write (input の 2.5 倍) は持たない。usage は
+    //     `cache_write_tokens_details.ttl_12h_tokens` で返るが、この表を引く
+    //     Codex backend の経路では 12 時間の寿命を頼めない
+    //     (`prompt_cache_options` が 400 になる、2026-12-22 実測)。
+    // gpt-6.3-astra と gpt-6.2-astra は同額。
+    row(
+        &[
+            "gpt-6.3-astra",
+            "gpt-6.3-astra-*",
+            "gpt-6.2-astra",
+            "gpt-6.2-astra-*",
+        ],
+        &[
+            (INPUT, 8.0),
+            (OUTPUT, 40.0),
+            (CACHE_WRITE, 10.0),
+            (CACHE_READ, 0.4),
+        ],
+        OPENAI_REFINEMENTS,
+    )
+    .over(
+        OPENAI_LONG_PROMPT,
+        &[
+            (INPUT, 16.0),
+            (OUTPUT, 60.0),
+            (CACHE_WRITE, 20.0),
+            (CACHE_READ, 0.8),
+        ],
+    ),
     row(
         &["gpt-6-astra", "gpt-6-astra-*"],
         &[
@@ -386,10 +425,24 @@ static TABLE: &[Row] = &[
             (CACHE_READ, 1.0),
         ],
         OPENAI_REFINEMENTS,
+    )
+    .over(
+        OPENAI_LONG_PROMPT,
+        &[
+            (INPUT, 20.0),
+            (OUTPUT, 75.0),
+            (CACHE_WRITE, 25.0),
+            (CACHE_READ, 2.0),
+        ],
     ),
-    // gpt-6.1-sol は 2026-09-30 確認 (changelog 2026-09-29 公開)。cache read が gpt-6-sol の半額。
+    // gpt-6.2-sol と gpt-6.1-sol は同額。cache read が gpt-6-sol の半額。
     row(
-        &["gpt-6.1-sol", "gpt-6.1-sol-*"],
+        &[
+            "gpt-6.2-sol",
+            "gpt-6.2-sol-*",
+            "gpt-6.1-sol",
+            "gpt-6.1-sol-*",
+        ],
         &[
             (INPUT, 2.0),
             (OUTPUT, 10.0),
@@ -397,19 +450,16 @@ static TABLE: &[Row] = &[
             (CACHE_READ, 0.1),
         ],
         OPENAI_REFINEMENTS,
-    ),
-    // gpt-6.1-terra は 2026-12-22 確認 (同じ Standard 表の Short 列)。
-    row(
-        &["gpt-6.1-terra", "gpt-6.1-terra-*"],
+    )
+    .over(
+        OPENAI_LONG_PROMPT,
         &[
-            (INPUT, 1.0),
-            (OUTPUT, 5.0),
-            (CACHE_WRITE, 1.25),
-            (CACHE_READ, 0.05),
+            (INPUT, 4.0),
+            (OUTPUT, 15.0),
+            (CACHE_WRITE, 5.0),
+            (CACHE_READ, 0.2),
         ],
-        OPENAI_REFINEMENTS,
     ),
-    // gpt-6 の sol / luna は 2026-09-23 確認 (同じ Standard 表)。導入価格の断りは無い。
     row(
         &["gpt-6-sol", "gpt-6-sol-*"],
         &[
@@ -419,6 +469,34 @@ static TABLE: &[Row] = &[
             (CACHE_READ, 0.2),
         ],
         OPENAI_REFINEMENTS,
+    )
+    .over(
+        OPENAI_LONG_PROMPT,
+        &[
+            (INPUT, 4.0),
+            (OUTPUT, 15.0),
+            (CACHE_WRITE, 5.0),
+            (CACHE_READ, 0.4),
+        ],
+    ),
+    row(
+        &["gpt-6.1-terra", "gpt-6.1-terra-*"],
+        &[
+            (INPUT, 1.0),
+            (OUTPUT, 5.0),
+            (CACHE_WRITE, 1.25),
+            (CACHE_READ, 0.05),
+        ],
+        OPENAI_REFINEMENTS,
+    )
+    .over(
+        OPENAI_LONG_PROMPT,
+        &[
+            (INPUT, 2.0),
+            (OUTPUT, 7.5),
+            (CACHE_WRITE, 2.5),
+            (CACHE_READ, 0.1),
+        ],
     ),
     row(
         &["gpt-6-luna", "gpt-6-luna-*"],
@@ -429,19 +507,34 @@ static TABLE: &[Row] = &[
             (CACHE_READ, 0.01),
         ],
         OPENAI_REFINEMENTS,
+    )
+    .over(
+        OPENAI_LONG_PROMPT,
+        &[
+            (INPUT, 0.2),
+            (OUTPUT, 0.75),
+            (CACHE_WRITE, 0.25),
+            (CACHE_READ, 0.02),
+        ],
     ),
-    // sol の $4/$20 は 2026-11-21 まで案内されている導入価格。通常価格は公表が
-    // 無く、表に置ける事実がこれしかない (推測した数字は置かない)。期限が来たら
-    // 改定を確認する。
     row(
         &["gpt-5.6-sol", "gpt-5.6-sol-*"],
         &[
-            (INPUT, 4.0),
-            (OUTPUT, 20.0),
-            (CACHE_WRITE, 5.0),
-            (CACHE_READ, 0.4),
+            (INPUT, 5.0),
+            (OUTPUT, 30.0),
+            (CACHE_WRITE, 6.25),
+            (CACHE_READ, 0.5),
         ],
         OPENAI_REFINEMENTS,
+    )
+    .over(
+        OPENAI_LONG_PROMPT,
+        &[
+            (INPUT, 10.0),
+            (OUTPUT, 45.0),
+            (CACHE_WRITE, 12.5),
+            (CACHE_READ, 1.0),
+        ],
     ),
     row(
         &["gpt-5.6-terra", "gpt-5.6-terra-*"],
@@ -452,6 +545,15 @@ static TABLE: &[Row] = &[
             (CACHE_READ, 0.2),
         ],
         OPENAI_REFINEMENTS,
+    )
+    .over(
+        OPENAI_LONG_PROMPT,
+        &[
+            (INPUT, 4.0),
+            (OUTPUT, 18.0),
+            (CACHE_WRITE, 5.0),
+            (CACHE_READ, 0.4),
+        ],
     ),
     row(
         &["gpt-5.6-luna", "gpt-5.6-luna-*"],
@@ -462,6 +564,15 @@ static TABLE: &[Row] = &[
             (CACHE_READ, 0.02),
         ],
         OPENAI_REFINEMENTS,
+    )
+    .over(
+        OPENAI_LONG_PROMPT,
+        &[
+            (INPUT, 0.4),
+            (OUTPUT, 1.8),
+            (CACHE_WRITE, 0.5),
+            (CACHE_READ, 0.04),
+        ],
     ),
 ];
 
@@ -726,6 +837,145 @@ mod tests {
             "cached and written tokens are part of input, as on every OpenAI row"
         );
         assert_eq!(gaps([model]), vec![]);
+    }
+
+    /// OpenAI の行は公式の Standard 表の Short と Long をそのまま持つ。
+    ///
+    /// developers.openai.com/api/docs/pricing の Standard 表 (2026-12-22 確認、
+    /// 100 万トークンあたり USD、Short / Long):
+    ///
+    /// | model | input | cached input | 30m write | output |
+    /// |---|---|---|---|---|
+    /// | gpt-6.3-astra | 8 / 16 | 0.40 / 0.80 | 10 / 20 | 40 / 60 |
+    /// | gpt-6.2-astra | 8 / 16 | 0.40 / 0.80 | 10 / 20 | 40 / 60 |
+    /// | gpt-6-astra | 10 / 20 | 1 / 2 | 12.50 / 25 | 50 / 75 |
+    /// | gpt-6.2-sol | 2 / 4 | 0.10 / 0.20 | 2.50 / 5 | 10 / 15 |
+    /// | gpt-6.1-sol | 2 / 4 | 0.10 / 0.20 | 2.50 / 5 | 10 / 15 |
+    /// | gpt-6-sol | 2 / 4 | 0.20 / 0.40 | 2.50 / 5 | 10 / 15 |
+    /// | gpt-6.1-terra | 1 / 2 | 0.05 / 0.10 | 1.25 / 2.50 | 5 / 7.50 |
+    /// | gpt-6-luna | 0.10 / 0.20 | 0.01 / 0.02 | 0.125 / 0.25 | 0.50 / 0.75 |
+    /// | gpt-5.6-sol | 5 / 10 | 0.50 / 1 | 6.25 / 12.50 | 30 / 45 |
+    /// | gpt-5.6-terra | 2 / 4 | 0.20 / 0.40 | 2.50 / 5 | 12 / 18 |
+    /// | gpt-5.6-luna | 0.20 / 0.40 | 0.02 / 0.04 | 0.25 / 0.50 | 1.20 / 1.80 |
+    ///
+    /// 表の 12h write の列 (input の 2.5 倍) は持たない。この表を引く Codex backend
+    /// の経路では 12 時間の寿命を頼めない (`prompt_cache_options` が 400 になる)
+    /// ので、cache write の単価は 30m write の列。区分の集合を map ごと比べるのは、
+    /// 12 時間の区分のような余計な区分が混ざっても気づくため。
+    ///
+    /// gpt-5.6-sol は $5 / $30 で、Standard 表に導入価格や期限の断りは無い。
+    #[test]
+    fn openai_rows_match_the_published_standard_table() {
+        type Rates = [f64; 4];
+        let rates = |[input, cached, write, output]: Rates| {
+            BTreeMap::from([
+                (TokenKind::input(), input),
+                (TokenKind::input_cache_read(), cached),
+                (TokenKind::input_cache_creation(), write),
+                (TokenKind::output(), output),
+            ])
+        };
+        let published: [(&str, Rates, Rates); 11] = [
+            (
+                "gpt-6.3-astra",
+                [8.0, 0.4, 10.0, 40.0],
+                [16.0, 0.8, 20.0, 60.0],
+            ),
+            (
+                "gpt-6.2-astra",
+                [8.0, 0.4, 10.0, 40.0],
+                [16.0, 0.8, 20.0, 60.0],
+            ),
+            (
+                "gpt-6-astra",
+                [10.0, 1.0, 12.5, 50.0],
+                [20.0, 2.0, 25.0, 75.0],
+            ),
+            ("gpt-6.2-sol", [2.0, 0.1, 2.5, 10.0], [4.0, 0.2, 5.0, 15.0]),
+            ("gpt-6.1-sol", [2.0, 0.1, 2.5, 10.0], [4.0, 0.2, 5.0, 15.0]),
+            ("gpt-6-sol", [2.0, 0.2, 2.5, 10.0], [4.0, 0.4, 5.0, 15.0]),
+            (
+                "gpt-6.1-terra",
+                [1.0, 0.05, 1.25, 5.0],
+                [2.0, 0.1, 2.5, 7.5],
+            ),
+            (
+                "gpt-6-luna",
+                [0.1, 0.01, 0.125, 0.5],
+                [0.2, 0.02, 0.25, 0.75],
+            ),
+            (
+                "gpt-5.6-sol",
+                [5.0, 0.5, 6.25, 30.0],
+                [10.0, 1.0, 12.5, 45.0],
+            ),
+            (
+                "gpt-5.6-terra",
+                [2.0, 0.2, 2.5, 12.0],
+                [4.0, 0.4, 5.0, 18.0],
+            ),
+            (
+                "gpt-5.6-luna",
+                [0.2, 0.02, 0.25, 1.2],
+                [0.4, 0.04, 0.5, 1.8],
+            ),
+        ];
+        for (model, short, long) in published {
+            let p = for_model(model).unwrap_or_else(|| panic!("{model} has a row"));
+            assert_eq!(p.rates, rates(short), "{model} Short");
+            let tier = p.long_context.as_ref().expect("priced by prompt length");
+            assert_eq!(tier.prompt_over, 272_000, "{model}");
+            assert_eq!(tier.rates, rates(long), "{model} Long");
+        }
+        assert_eq!(gaps(published.map(|(model, _, _)| model)), vec![]);
+    }
+
+    /// OpenAI の Long は、cache を含む `input_tokens` の総数が 272,000 を超えた
+    /// 1 本に当たる。ちょうど 272,000 は Short。
+    ///
+    /// 料金表の規則: "use Short for requests with up to 272,000 input tokens,
+    /// including cached input. Above 272,000 input tokens, Long rates apply to all
+    /// input and output tokens in that request"。
+    ///
+    /// OpenAI の `input_tokens` は cached も cache write も含む総数なので、prompt の
+    /// 長さは総数そのもの。Anthropic の行のように input + cache read + cache write
+    /// と足すと、総数 272,000 (うち cached 200,000 / write 50,000) を 522,000 と
+    /// 数えて Long にしてしまう。ここではその 1 本が Short に留まることを見る。
+    ///
+    /// gpt-6.1-terra、output 1,000:
+    ///
+    /// - 総数 272,000: 普通の入力 22,000 x 1 + cached 200,000 x 0.05 + write 50,000
+    ///   x 1.25 + output 1,000 x 5 = $0.0995 (Short)
+    /// - 総数 272,001: 普通の入力 22,001 x 2 + cached 200,000 x 0.1 + write 50,000
+    ///   x 2.5 + output 1,000 x 7.5 = $0.196502 (Long。cache 分も output も上がる)
+    #[test]
+    fn openai_long_rates_apply_above_272k_input_tokens_cache_included() {
+        let request = |total: u64| {
+            let mut usage = TokenUsage::default();
+            usage.set(TokenKind::input(), total);
+            usage.set(TokenKind::input_cache_read(), 200_000);
+            usage.set(TokenKind::input_cache_creation(), 50_000);
+            usage.set(TokenKind::output(), 1_000);
+            usage
+        };
+        let p = for_model("gpt-6.1-terra").unwrap();
+
+        let at_the_threshold = request(272_000);
+        assert_eq!(p.prompt_tokens(&at_the_threshold), 272_000);
+        assert!(!p.is_long_context(&at_the_threshold));
+        assert_eq!(cost_of_one("gpt-6.1-terra", &at_the_threshold), 0.0995);
+
+        let over_it = request(272_001);
+        assert_eq!(p.prompt_tokens(&over_it), 272_001);
+        assert!(p.is_long_context(&over_it));
+        assert_eq!(cost_of_one("gpt-6.1-terra", &over_it), 0.196502);
+
+        // cache write の内訳が届かない記録 (cached だけ) でも、数えるのは総数。
+        let mut cached_only = TokenUsage::default();
+        cached_only.set(TokenKind::input(), 272_001);
+        cached_only.set(TokenKind::input_cache_read(), 272_000);
+        assert_eq!(p.prompt_tokens(&cached_only), 272_001);
+        assert!(p.is_long_context(&cached_only));
     }
 
     /// Fable 5.2 / Mythos 5.2 は 5 系の glob に飲まれず、5.1 より安い自分の行に当たる。
@@ -1071,8 +1321,8 @@ mod tests {
         observed.set(TokenKind::input_cache_read(), 300_000);
         observed.set(TokenKind::input_cache_creation(), 200_000);
 
-        // 普通の入力 50 万 x $4 + read 30 万 x $0.4 + write 20 万 x $5。
-        assert_eq!(p.cost(&observed, &TokenUsage::default()), 2.0 + 0.12 + 1.0);
+        // 普通の入力 50 万 x $5 + read 30 万 x $0.5 + write 20 万 x $6.25。
+        assert_eq!(p.cost(&observed, &TokenUsage::default()), 2.5 + 0.15 + 1.25);
     }
 
     /// cache write の届かない記録でも、cached の分だけは引かれる。
@@ -1086,7 +1336,7 @@ mod tests {
         observed.set(TokenKind::input(), 1_000_000);
         observed.set(TokenKind::input_cache_read(), 300_000);
 
-        assert_eq!(p.cost(&observed, &TokenUsage::default()), 2.8 + 0.12);
+        assert_eq!(p.cost(&observed, &TokenUsage::default()), 3.5 + 0.15);
     }
 
     /// Anthropic 行の `input` はキャッシュ分を含まない。引かずに足す。
