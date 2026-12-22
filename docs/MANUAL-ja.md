@@ -129,7 +129,7 @@ sub = "none"
 
 分岐時間 = (1 時間 write の単価 ÷ cache read の単価) × 55 分。送り直し続ける費用が cache の作り直し 1 回に追いつく点で、モデルの単価だけで決まる (Fable 5.1 なら 80 回ぶん = 73.3 時間、Opus 5.5 なら 40 回ぶん = 36.7 時間、Opus 5 なら 20 回ぶん = 18.3 時間)。比率で書くと、単価の違うモデルに同じ判断基準を当てられる (`0.3` は Fable 5.1 で 22 時間、Opus 5.5 で 11 時間、Opus 5 で 5.5 時間)。過去 7 日の実測では **0.2〜0.35** が目安 (`scripts/keepalive-horizon-sim.py`)。
 
-単価表に無いモデルでは比率を時間に直せないので、既定の 8 時間に落ちる。その組み合わせは起動時のログと `llm-gateway check` が名前を挙げる。
+単価表に 1 時間 write と cache read の単価が無いモデル (表に無いモデルと、TTL 別の cache write の単価を表に持たない OpenAI の行) では比率を時間に直せないので、既定の 8 時間に落ちる。その組み合わせは起動時のログと `llm-gateway check` が名前を挙げる。
 
 触るのは `cache_control` だけで、ブレークポイントの位置と数は変えない。呼び出し元は 4 通りに分かれる。`metadata.user_id` に `parent_session_id` があればサブエージェント (`sub`)。無い場合は `system` 先頭ブロックの請求ヘッダを見て、`cc_entrypoint` が `cli` 以外 (`sdk-cli` = `claude -p` 等) なら 1 回きりの呼び出し (`oneshot`)、`cli` か請求ヘッダ無しならメイン (`main`)。`metadata` が読めない相手 (`unknown`) はメイン扱い。**`sub` 側の戦略に乗るのは `sub` と `oneshot`** — どちらも続きが来ないので、続きを当て込んだ扱いをしても報われない。
 

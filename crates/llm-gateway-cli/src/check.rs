@@ -109,10 +109,15 @@ pub fn run(config_path: &Path) -> Result<ExitCode, Failure> {
     }
 
     let unpriced = config.keepalive_horizon_without_pricing(&|model| {
-        llm_gateway::preset::pricing::for_model(model).is_some()
+        llm_gateway::config::KeepaliveHorizon::breakeven(
+            llm_gateway::preset::pricing::for_model(model).as_ref(),
+        )
+        .is_some()
     });
     if !unpriced.is_empty() {
-        println!("\nwarning: no price is known for these models, so a keepalive horizon");
+        println!(
+            "\nwarning: no 1-hour cache write or cache read price is known for these models, so a keepalive horizon"
+        );
         println!("written as a share of the break-even time falls back to the default:");
         for (ns_name, model) in &unpriced {
             println!("  {ns_name}: {model}");

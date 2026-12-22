@@ -129,7 +129,7 @@ The strategies:
 
 The break-even time is `(1h write rate / cache read rate) x 55 minutes` — the point where resending for that long costs as much as rebuilding the cache once. It follows from the model's prices alone (80 pings, 73.3 hours, for Fable 5.1; 40 pings, 36.7 hours, for Opus 5.5; 20 pings, 18.3 hours, for Opus 5), so a share applies the same judgement to models that cost differently (`0.3` is 22 hours on Fable 5.1, 11 hours on Opus 5.5, and 5.5 hours on Opus 5). Measured against the last seven days, **0.2 to 0.35** is the useful range (`scripts/keepalive-horizon-sim.py`).
 
-A model the price table does not cover cannot turn a share into hours, so it falls back to the default of eight hours; the startup log and `llm-gateway check` name those combinations.
+A model without both a 1h write rate and a cache read rate in the price table (a model the table does not cover, or an OpenAI row, which has no per-TTL cache write rate in the table) cannot turn a share into hours, so it falls back to the default of eight hours; the startup log and `llm-gateway check` name those combinations.
 
 Only `cache_control` is touched; breakpoints are never added or moved. A request counts as a subagent (`sub`) when its `metadata.user_id` carries `parent_session_id`. Without one, the billing header in the first `system` block decides: any `cc_entrypoint` other than `cli` (`sdk-cli`, from `claude -p`) is a one-shot call (`oneshot`), while `cli` or no header at all is the main conversation (`main`). A caller that cannot be read (`unknown`) is treated as the main conversation. **The `sub` side applies to both `sub` and `oneshot`** — neither is continued, so treating them as a conversation to come pays nothing back.
 

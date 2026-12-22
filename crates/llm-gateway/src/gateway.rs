@@ -97,13 +97,16 @@ fn warn_about_gaps(config: &Config) {
     }
 
     for (ns_name, model) in config.keepalive_horizon_without_pricing(&|model| {
-        crate::preset::pricing::for_model(model).is_some()
+        crate::config::KeepaliveHorizon::breakeven(
+            crate::preset::pricing::for_model(model).as_ref(),
+        )
+        .is_some()
     }) {
         warn!(
             namespace = ns_name,
             model,
             hours = crate::config::DEFAULT_KEEPALIVE_HORIZON.as_secs() / 3600,
-            "no price is known for this model, so the keepalive horizon falls back to the default"
+            "no 1-hour cache write or cache read price is known for this model, so the keepalive horizon falls back to the default"
         );
     }
 }
@@ -1322,8 +1325,9 @@ impl<P: CredentialPersistence> Gateway<P> {
 
     /// この系列で送り直し続ける上限 (DR-0024 §3)。
     ///
-    /// 比率で書かれた上限は、そのモデルの単価から起こす。単価を持たない
-    /// モデルでは既定へ落ちる — 推測した分岐時間で送り直し続けるより、
+    /// 比率で書かれた上限は、そのモデルの単価から起こす。1 時間 write か
+    /// cache read の単価を持たないモデルでは既定へ落ちる — 推測した分岐時間で
+    /// 送り直し続けるより、
     /// 決め打ちの長さのほうが読める (設定を書いた時点で警告している)。
     fn horizon_for(&self, call: &Call<'_>, route: &Route) -> std::time::Duration {
         call.cache
@@ -1335,13 +1339,14 @@ impl<P: CredentialPersistence> Gateway<P> {
             .unwrap_or(crate::config::DEFAULT_KEEPALIVE_HORIZON)
     }
 
-    /// このモデルの損益分岐時間 (DR-0024 §3)。単価が分からなければ `None`。
+    /// このモデルの損益分岐時間 (DR-0024 §3)。1 時間 write か cache read の
+    /// 単価が分からなければ `None`。
     ///
     /// 設定の期間が比率で書かれているかに依らず出す — 見る側が知りたいのは
     /// 「今の継ぎ足しが分岐点の手前か先か」で、書き方は関係ない。
     fn breakeven_for(&self, call: &Call<'_>, route: &Route) -> Option<std::time::Duration> {
         let pricing = route.preset.metering().pricing(call.model);
-        crate::config::KeepaliveHorizon::Ratio(1.0).resolve(pricing.as_ref())
+        crate::config::KeepaliveHorizon::breakeven(pricing.as_ref())
     }
 
     /// この 1 本を控える (= 送り直しの対象にする) 条件を満たすか。

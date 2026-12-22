@@ -815,27 +815,28 @@ pub enum KeepaliveHorizon {
 /// 送り直す間隔。分岐時間はこの間隔で ping を打ち続ける前提で決まる。
 const KEEPALIVE_INTERVAL_SECS: f64 = 55.0 * 60.0;
 
-/// 1 時間 cache の write は input の何倍か (Anthropic の課金区分)。
-const ONE_HOUR_WRITE_MULTIPLIER: f64 = 2.0;
-
 impl KeepaliveHorizon {
-    /// このモデルでの上限。比率指定で単価が分からなければ `None`。
-    ///
-    /// 比率の基準になる分岐時間は「送り直し続ける費用が、cache を作り直す
-    /// 費用に追いつく点」。プレフィックス全量を 1 時間 write で書き直す費用を、
-    /// 同じ量の read (= 送り直し 1 回) で割ると何回ぶんかが出る。
+    /// このモデルでの上限。比率指定で分岐時間が分からなければ `None`。
     pub fn resolve(self, pricing: Option<&Pricing>) -> Option<Duration> {
-        let ratio = match self {
-            Self::Fixed(duration) => return Some(duration),
-            Self::Ratio(ratio) => ratio,
-        };
+        match self {
+            Self::Fixed(duration) => Some(duration),
+            Self::Ratio(ratio) => Some(Self::breakeven(pricing)?.mul_f64(ratio)),
+        }
+    }
+
+    /// このモデルの損益分岐時間 (DR-0024 §3)。
+    ///
+    /// 「送り直し続ける費用が、cache を作り直す費用に追いつく点」。プレフィックス
+    /// 全量を 1 時間 write で書き直す費用を、同じ量の read (= 送り直し 1 回) で
+    /// 割ると何回ぶんかが出る。両方とも単価表の実値を使い、input からの倍率では
+    /// 起こさない。1 時間 write か cache read の単価を持たないモデル (TTL 別の
+    /// 値付けを表に持たない upstream を含む) では `None`。
+    pub fn breakeven(pricing: Option<&Pricing>) -> Option<Duration> {
         let rate = |kind: TokenKind| pricing?.rates.get(&kind).copied().filter(|usd| *usd > 0.0);
-        let input = rate(TokenKind::input())?;
+        let write = rate(TokenKind::input_cache_creation_1h())?;
         let read = rate(TokenKind::input_cache_read())?;
-        let pings = input * ONE_HOUR_WRITE_MULTIPLIER / read;
-        Some(Duration::from_secs_f64(
-            pings * KEEPALIVE_INTERVAL_SECS * ratio,
-        ))
+        let pings = write / read;
+        Some(Duration::from_secs_f64(pings * KEEPALIVE_INTERVAL_SECS))
     }
 }
 
@@ -4408,6 +4409,91 @@ keepalive_horizon = {written}
             ),
             Some(9.0),
             "hours are hours whatever the model costs"
+        );
+    }
+
+    /// 分岐時間は単価表の 1 時間 write の単価から出し、input の倍率では起こさない。
+    ///
+    /// 単価表は「倍率でなく実値で持つ」方針で、1 時間 write が input の 2 倍で
+    /// ない upstream の行も同じ表に並ぶ。ここで input x 2 を使うと、表に書いた
+    /// 1 時間 write の値と食い違った分岐時間で送り直し続けることになる。
+    ///
+    /// 試験の単価は input $1・1 時間 write $3 (input の 3 倍)・cache read $0.10。
+    /// 分岐時間は 3 / 0.1 = 30 回ぶん x 55 分 = 27.5 時間で、input x 2 から
+    /// 起こすと 20 回ぶん = 18.3 時間になる。比率 0.3 は 8.25 時間。
+    #[test]
+    fn the_break_even_follows_the_one_hour_write_price_not_a_multiple_of_input() {
+        let pricing = |rates: &[(TokenKind, f64)]| Pricing {
+            rates: rates.iter().cloned().collect(),
+            ..Default::default()
+        };
+        // 割り算の誤差を拾わないよう、時間は 100 分の 1 で丸めて比べる。
+        let hours = |duration: Option<Duration>| {
+            duration.map(|d| (d.as_secs_f64() / 3600.0 * 100.0).round() / 100.0)
+        };
+
+        let tripled = pricing(&[
+            (TokenKind::input(), 1.0),
+            (TokenKind::input_cache_creation_1h(), 3.0),
+            (TokenKind::input_cache_read(), 0.1),
+        ]);
+        assert_eq!(
+            hours(KeepaliveHorizon::breakeven(Some(&tripled))),
+            Some(27.5)
+        );
+        assert_eq!(
+            hours(KeepaliveHorizon::Ratio(0.3).resolve(Some(&tripled))),
+            Some(8.25)
+        );
+
+        // 1 時間 write の単価が無ければ分岐時間は出ない。input と cache read が
+        // あっても、倍率を仮定して埋めない (推測した分岐時間で送り直さない)。
+        let without_one_hour = pricing(&[
+            (TokenKind::input(), 1.0),
+            (TokenKind::input_cache_creation(), 1.25),
+            (TokenKind::input_cache_read(), 0.1),
+        ]);
+        assert_eq!(KeepaliveHorizon::breakeven(Some(&without_one_hour)), None);
+        assert_eq!(
+            KeepaliveHorizon::Ratio(0.3).resolve(Some(&without_one_hour)),
+            None
+        );
+        // 時間で書いた上限は単価に依らない。
+        assert_eq!(
+            KeepaliveHorizon::Fixed(Duration::from_secs(3600)).resolve(Some(&without_one_hour)),
+            Some(Duration::from_secs(3600))
+        );
+    }
+
+    /// TTL 別の cache write を表に持たない行 (OpenAI の gpt-6 系) は、比率を
+    /// 時間に直せないモデルとして挙がる。
+    ///
+    /// 単価表に行があることと、分岐時間が出せることは別。行の有無で判定すると、
+    /// 警告せずに既定の長さへ落ちる。
+    #[test]
+    fn a_model_without_a_one_hour_write_price_is_named_for_a_share() {
+        let config: Config = toml::from_str(
+            r#"
+[routes.mixed]
+provider = "anthropic"
+url = "http://127.0.0.1:8317"
+models = ["gpt-6-sol", "claude-opus-5"]
+
+[[ns.default.cache]]
+models = ["*"]
+main = "keepalive"
+keepalive_horizon = 0.3
+"#,
+        )
+        .unwrap();
+
+        assert!(crate::preset::pricing::for_model("gpt-6-sol").is_some());
+        assert_eq!(
+            config.keepalive_horizon_without_pricing(&|model| {
+                KeepaliveHorizon::breakeven(crate::preset::pricing::for_model(model).as_ref())
+                    .is_some()
+            }),
+            vec![("default", "gpt-6-sol")]
         );
     }
 

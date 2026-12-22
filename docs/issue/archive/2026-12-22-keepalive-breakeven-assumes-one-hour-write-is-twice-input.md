@@ -1,9 +1,10 @@
 ---
 title: keepalive の分岐時間が 1 時間 write を「input の 2 倍」の固定値で出している
-status: open
+status: resolved
 category: design
 created: 2026-12-22
 origin: 自リポ TODO (Haiku 5.5 の料金の対応中に判明)
+close_reason: implemented
 ---
 
 # keepalive の分岐時間が 1 時間 write を「input の 2 倍」の固定値で出している
@@ -20,15 +21,11 @@ origin: 自リポ TODO (Haiku 5.5 の料金の対応中に判明)
 
 OpenAI の料金表は cache write を 30m write と 12h write の 2 列で持つ (2026-12-22 取得)。Anthropic の「1 時間 write」に当たる区分は無い。
 
-## 実装の控え
+## 裁定 (kawaz 2026-12-22)
 
-単価表の実値に替える実装 (`KeepaliveHorizon::breakeven` の追加、起動時の警告と `llm-gateway check` の判定を「分岐時間が出せるか」に替える、MANUAL と DR-0024 の更新、テスト 2 本) は、main に載せていない jj の change に置いてある (説明文: `wip(keepalive): 分岐時間を単価表の 1 時間 write から出す`)。
-
-## 決めること
-
-1 時間 write の単価を持たない upstream の分岐時間の扱い。裁定は `docs/QUESTIONS.md` の KH-Q1。
+単価表の実値に替える。gpt 系に keepalive を当てる意図は無く、`models = ["*"]` で巻き込まれていただけなので、稼働中の設定の cache 規則を `models = ["claude-*"]` に絞る。1 時間 write の単価を持たないモデルに比率指定が当たった場合は、起動時と `llm-gateway check` で名指しして既定の長さにする。
 
 ## 受け入れ条件
 
-- [ ] 裁定があり、DR-0024 に反映されている
-- [ ] 分岐時間が単価表の 1 時間 write の単価から出ており、1 時間 write が input の 2 倍でない行で値が変わるテストがある
+- [x] 裁定があり、DR-0024 に反映されている
+- [x] 分岐時間が単価表の 1 時間 write の単価から出ており、1 時間 write が input の 2 倍でない行で値が変わるテストがある
