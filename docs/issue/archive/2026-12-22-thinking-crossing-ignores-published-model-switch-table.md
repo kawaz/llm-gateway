@@ -1,9 +1,11 @@
 ---
 title: thinking の model の跨ぎの判定が、公開された「どのモデルがどの block を読めるか」の表を使っていない
-status: open
+status: discarded
 category: design
 created: 2026-12-22
 origin: lab-claude からの指摘 (Claude Code 2.1.354 と Opus 5.6 / Sonnet 5.6 の検証)
+close_reason: discarded
+close_ref: dr/DR-0035
 ---
 
 # thinking の model の跨ぎの判定が、公開された「どのモデルがどの block を読めるか」の表を使っていない
@@ -37,21 +39,14 @@ DR-0035 決定 1 は、履歴の thinking を読めるのは「生成したの�
 - alias `opus` の解決先が `claude-opus-5-5` から `claude-opus-5-6` に替わった。5.5 の thinking を履歴に持つ会話が 5.6 へ送られると、今の判定は跨ぎとし、`on_thinking_crossing = "thinking_as_text"` の namespace (稼働中の personal 等) では以後の全リクエストの thinking を text にする。表では Opus 5.6 は Opus 5.5 の block を読めるので、この変換は推論を署名付きのまま運べる場面で捨てている (prompt cache も 1 度壊れる)
 - lab-claude の実測 (`experiments/33-2-1-354/models/README.md` の `cross2` / `refork`): 5.5 → 5.6 で変換された会話を fork すると session id が変わって出所が空になり、元の履歴 (変換前) がそのまま送られる。変換後の prefix に対して生成された thinking block は prefix check に外れ、200 のまま `thinking_dropped` / `prefix_binding_mismatch` で捨てられた (1 account で確認)。5.6 の資料は prefix check の失敗を既定で 400 (「bound to a different conversation」) とするので、account によっては fork や、出所の寿命 (24 時間) が切れた後の再開が 400 になりうる。これは表の有無に関わらず `thinking_as_text` の既知の端 (DR-0035「24 時間より長く黙った session」) が、5.6 で黙った drop から 400 に変わりうるという点
 
-## 決めること
+## 裁定 (kawaz 2026-12-23)
 
-1. model の跨ぎの判定に公開された表を使うか (読める組は跨ぎとしない)
-2. 使うなら表の置き場 (コードに既定を持ち設定で差し替える `account_bound_thinking` と同じ形か、コードだけか) と、表に無いモデル名 (date 接尾辞付き、将来のモデル) の扱い (今のまま「違えば跨ぎ」に倒すか)
-3. `thinking_as_text` で変換した会話が、出所を失った後 (fork・寿命切れ) に元の履歴で送られて 400 になりうる点への対処の要否
+今のまま。バージョン違いは別モデルとして扱い、モデル名が違えば跨ぎとする。公式の表で読める組も跨ぎに含める。DR-0035 の決定 1 と「却下した案」に反映した。
 
-裁定は `docs/QUESTIONS.md` の TC-Q1。
+`thinking_as_text` で変換した会話が出所を失った後 (fork・寿命切れ) に元の履歴で送られ、prefix check に外れる点は、DR-0035 の既知の端のまま (5.6 では account によって 400 になりうる)。対処はしていない。
 
 ## 一次資料
 
 - 公式: Preserved thinking、[Opus 5.6 の移行ガイド](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide) の「Model switches」「Editing earlier turns returns an error by default」
 - lab-claude の `experiments/33-2-1-354/models/README.md` の「5.5 → 5.6 の跨ぎで gateway が thinking を text にした会話を fork する」
 - DR-0035 (決定 1 の「同一性の定義」、既知の端)
-
-## 受け入れ条件
-
-- [ ] 判定に表を使うかの裁定があり、DR-0035 に反映されている
-- [ ] 使う場合、読める組の跨ぎで変換も印も付かないテストと、読めない組で今の振る舞いが残るテストがある

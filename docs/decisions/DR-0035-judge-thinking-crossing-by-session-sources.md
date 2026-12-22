@@ -55,7 +55,7 @@ account_bound_thinking = ["claude-sonnet-5-5", "claude-sonnet-5-5-*", "claude-fa
 
 同一性の定義:
 
-- **model の同一性**は、gateway が解決したモデル名の文字列そのまま (経路ごとの upstream 名への書き換えの前)。date 接尾辞の除去や family への正規化はしない。どのモデルの組が互いの block を読めるかの表は公開されておらず (資料が名指しするのは「Sonnet 5.5 の block を読むのは Sonnet 5.5 だけ」)、バージョン違いで落ちるかも分かっていないので、推測の規則を足さない
+- **model の同一性**は、gateway が解決したモデル名の文字列そのまま (経路ごとの upstream 名への書き換えの前)。**バージョン違いは別モデルとして扱う** (kawaz 裁定 2026-12-23)。date 接尾辞の除去や family への正規化はせず、公式の「どのモデルがどのモデルの block を読めるか」の表 ([Preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#which-model-switches-keep-reasoning)) で読める組 (Opus 5.5 → Opus 5.6 等) も跨ぎとする
 - **account の同一性**は credential 名。同じ credential を指す経路は同じ account、別の credential は別 account。credential を持たない経路 (relay) は経路名を account 名として扱う (中の account を gateway は知らない)。linked account は無い前提で、同一視の設定は持たない
 
 経路 R へモデル M を送る時、その 1 本が属する連なりの出所 (決定 2) に次を満たす tuple `t` が 1 つでもあれば、その 1 本は **跨いでいる**。
@@ -190,6 +190,7 @@ on_thinking_crossing = "thinking_as_text"  # この namespace だけ上書き
 - **鍵を `(namespace, session, model)`・値を開始 account のまま、model の跨ぎを別の機構で足す**: model の跨ぎは session をモデルを越えて束ねないと見えない。鍵にモデルを含めたままでは、モデルごとの表を横断して引く別の仕組みが要り、状態が 2 つに割れる
 - **「跨いだ」フラグを持ち続ける**: 出所の集合から導けるので、状態が二重になる (どちらが正かを合わせる規則が要る)。集合なら 2 unit の言い分も `decided_at` min / `seen` max で当てるだけで済む
 - **モデル名を date 接尾辞の除去などで family にまとめる**: バージョン違いの block が読めるかは未知数で、まとめた結果「読める」とみなして素通しすると、落ちた時に何も見えない
+- **公式の表で読める組は跨ぎとしない** (表をコードの既定として持つ、または設定で差し替える): 読める組では署名付きの推論と prompt cache を保てる。採らないのは、バージョン違いは別モデルとして扱うと決めているため (決定 1)。表は資料の改定に追従する保守が要り、読めると見なした組が実際に落ちた時は何も見えない
 - **全リクエストを出所の対象にする**: 同じ session で別モデルが走る脇の呼び出しが本流を跨ぎ扱いにし、`thinking_as_text` の session では本流の thinking まで text になる (決定 3)
 - **affinity ごと永続化する**: 経路名の優先は 1 時間で捨ててよい状態で、永続化すると 2xx ごとに書くことになり、reload の引き継ぎ規則 (経路が変わったら捨てる) もファイル側に持ち込むことになる
 - **affinity の寿命を延ばすだけ / 出所の寿命だけメモリで延ばす**: 沈黙は塞げるが、restart と unit の移動は塞げない
