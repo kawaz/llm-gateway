@@ -2,6 +2,7 @@
 
 | date | category | status | issue | title | blocked_by |
 |---|---|---|---|---|---|
+| 2026-12-24 | request | open | [attestation-with-build-workflow](./2026-12-24-attestation-with-build-workflow.md) | 成果物の attestation を actions/attest と build.yml の構成に揃える |  |
 | 2026-11-22 | design | open | [align-declared-fork-to-parent-prefix](./2026-11-22-align-declared-fork-to-parent-prefix.md) | 親を名乗った fork の messages を、親の控えの bytes に揃えて prompt cache を当てる |  |
 | 2026-11-06 | design | open | [keychain-persistence-backend-for-credentials](./2026-11-06-keychain-persistence-backend-for-credentials.md) | credential の置き場に macOS keychain backend を足す |  |
 | 2026-11-06 | bug | open | [openai-translation-rejects-non-text-system-blocks](./2026-11-06-openai-translation-rejects-non-text-system-blocks.md) | OpenAI 変換が text 以外の system block で request 全体を断る |  |
