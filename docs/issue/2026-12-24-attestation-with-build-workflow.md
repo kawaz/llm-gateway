@@ -27,4 +27,18 @@ kawaz のリポで GitHub Release に添付する成果物に、同じ形で att
 
 `build.yml` は version を上げた push でしか動かない。入れるのは今でもよいが、次のリリースの時に reference にある検証スクリプトで全部の成果物を確かめる。
 
+## 対応 (2026-12-24)
+
+採用した。release.yml と bump-semver の基準実装を読み、上の「今の形との違い」が実物と合っていることを確かめたうえで、次の形にした。
+
+- `build.yml` (`workflow_call`): ビルド・署名・notarize・圧縮の `build` job と、`.sha256` の生成と `actions/attest@v4` の `attest` job
+- `release.yml`: `build.yml` を呼び (署名の secrets 6 つを名前で渡す)、`publish-release` は `contents: write` だけで `gh release create` する
+- 公開状態を `gh api` で調べる step は消し、attestation の step の `if: ${{ !github.event.repository.private }}` に替えた
+- `actionlint` は通っている
+
+残っていること。
+
+- [ ] 動作は未確認。次のリリースで、reference の検証スクリプトで公開された成果物を全部確かめる (`.tar.gz` 4 つと `.sha256` 4 つ)
+- [ ] README への検証コマンドの記載。README にも MANUAL にもインストールの節が無く、書く場所が無いので入れていない。インストールの節を作る時に一緒に書く
+
 展開の一覧は bump-semver の `docs/issue/2026-12-24-roll-out-attestation-to-other-repos.md` にある。
